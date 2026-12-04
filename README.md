@@ -70,13 +70,13 @@ O cronograma supõe um time de **~8–10 pessoas** (1 squad de produto + 2 de pl
 
 ## Entregáveis em PDF
 
-Os PDFs ficam em [`entregaveis/`](entregaveis/), na raiz, e têm o mesmo conteúdo dos capítulos em `docs/`, com capa, sumário e as figuras em página inteira.
+Os PDFs ficam na raiz do repositório e têm o mesmo conteúdo dos capítulos em `docs/`, com capa, sumário e as figuras em página inteira.
 
 | Arquivo | Conteúdo |
 |---|---|
-| [`SME-Proposta-de-Arquitetura-Completa.pdf`](entregaveis/SME-Proposta-de-Arquitetura-Completa.pdf) | Documento único com capa, sumário, todos os capítulos com as figuras no ponto em que são discutidas e o caderno de diagramas como anexo |
-| [`SME-Caderno-de-Diagramas.pdf`](entregaveis/SME-Caderno-de-Diagramas.pdf) | Os 12 diagramas em página inteira (paisagem), com título e descrição, para projetar ou imprimir |
-| [`documentos/`](entregaveis/documentos/) | Cada capítulo (00 a 12) em PDF separado, com capa própria |
+| [`SME-Proposta-de-Arquitetura-Completa.pdf`](SME-Proposta-de-Arquitetura-Completa.pdf) | Documento único com capa, sumário, todos os capítulos com as figuras no ponto em que são discutidas e o caderno de diagramas como anexo |
+| [`SME-Caderno-de-Diagramas.pdf`](SME-Caderno-de-Diagramas.pdf) | Os 12 diagramas em página inteira (paisagem), com título e descrição, para projetar ou imprimir |
+| [`documentos/`](documentos/) | Cada capítulo (00 a 12) em PDF separado, com capa própria |
 
 ## Documentos (leitura recomendada)
 
@@ -187,10 +187,9 @@ O registro completo, com contexto, alternativas e consequências, está nos [20 
 .
 ├── README.md                                   # este arquivo
 ├── Apresentacao_Arquiteto_Solucoes.pdf / .pptx # apresentação do perfil profissional
-├── entregaveis/                                # PDFs para o cliente
-│   ├── SME-Proposta-de-Arquitetura-Completa.pdf
-│   ├── SME-Caderno-de-Diagramas.pdf
-│   └── documentos/                             # um PDF por capítulo
+├── SME-Proposta-de-Arquitetura-Completa.pdf    # documento completo para o cliente
+├── SME-Caderno-de-Diagramas.pdf                # os 12 diagramas em página inteira
+├── documentos/                                 # um PDF por capítulo
 ├── docs/                                       # capítulos em Markdown
 │   ├── 00-sumario-executivo.md
 │   ├── 01-entendimento-e-diagnostico.md
