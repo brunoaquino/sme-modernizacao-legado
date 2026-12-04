@@ -74,7 +74,7 @@ Os PDFs ficam na raiz do repositório e têm o mesmo conteúdo dos capítulos em
 
 | Arquivo | Conteúdo |
 |---|---|
-| [`SME-Proposta-de-Arquitetura-Completa.pdf`](SME-Proposta-de-Arquitetura-Completa.pdf) | Documento único com capa, sumário, todos os capítulos com as figuras no ponto em que são discutidas e o caderno de diagramas como anexo |
+| [`SME-Proposta-de-Arquitetura-Completa.pdf`](SME-Proposta-de-Arquitetura-Completa.pdf) | Documento único com capa, sumário, todos os capítulos e cada figura no ponto em que é discutida |
 | [`SME-Caderno-de-Diagramas.pdf`](SME-Caderno-de-Diagramas.pdf) | Os 12 diagramas em página inteira (paisagem), com título e descrição, para projetar ou imprimir |
 | [`documentos/`](documentos/) | Cada capítulo (00 a 12) em PDF separado, com capa própria |
 
