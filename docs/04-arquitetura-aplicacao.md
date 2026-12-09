@@ -1,6 +1,6 @@
 # Arquitetura de aplicação
 
-**Resumo.** A aplicação fica em microsserviços Django, um subdomínio por serviço, cada um com banco, pipeline, imagem e escala próprios, e com linguagem publicada por eventos. Frequência, o maior pico de escrita, usa partição por ano letivo, transação curta e idempotência no `svc-frequencia`; nota vive no `svc-notas`, no mesmo corte de produto e em outro deploy. Boletim, documento e relatório consomem evento e não consultam o banco alheio. A validação pública é outro serviço, com projeção mínima, sem o processo que gera PDF. O frontend é um SPA React modular (TypeScript, Vite), servido por S3 e CloudFront, com OIDC no Keycloak e rascunho local para nota e frequência. A autenticação acontece na borda AWS (Lambda Authorizer no API Gateway), antes do ambiente on-prem: os serviços recebem a identidade pronta e fazem só a autorização fina de domínio. O contrato é `/v1` em OpenAPI, com teste de contrato. Durante a convivência, o legado entra por camada anticorrupção e por CDC, nunca por join cruzado. Diagramas oficiais: **04 Mapa de Contextos DDD** e **03 C4 Componentes — Diário (React + Django)**, na [galeria de diagramas](../README.md#diagramas).
+**Resumo.** A aplicação fica em microsserviços Django, um subdomínio por serviço, cada um com banco, pipeline, imagem e escala próprios, e com linguagem publicada por eventos. Frequência, o maior pico de escrita, usa partição por ano letivo, transação curta e idempotência no `svc-frequencia`; nota vive no `svc-notas`, no mesmo corte de produto e em outro deploy. Boletim, documento e relatório consomem evento e não consultam o banco alheio. A validação pública é outro serviço, com projeção mínima, sem o processo que gera PDF. O frontend é um SPA React modular (TypeScript, Vite), servido por nginx no cluster atrás do APISIX, com OIDC no Keycloak e rascunho local para nota e frequência. A autenticação acontece na entrada (APISIX), antes de qualquer serviço: os serviços recebem a identidade pronta, por mTLS, e fazem só a autorização fina de domínio. O contrato é `/v1` em OpenAPI, com teste de contrato. Durante a convivência, o legado entra por camada anticorrupção e por CDC, nunca por join cruzado. Diagramas oficiais: **04 Mapa de Contextos DDD** e **03 C4 Componentes — Diário (React + Django)**, na [galeria de diagramas](../README.md#diagramas).
 
 ## Mapa de contextos
 
@@ -57,7 +57,7 @@ flowchart LR
 
 | Upstream | Downstream | Relação | Contrato |
 |---|---|---|---|
-| Keycloak | Borda (Lambda Authorizer lê o JWKS), os dois frontends e chamadas serviço-a-serviço | Open Host Service | OIDC, JWT |
+| Keycloak | Entrada (o APISIX lê o JWKS), os dois frontends e chamadas serviço-a-serviço | Open Host Service | OIDC, JWT |
 | Legado .NET, enquanto for mestre do contexto | Serviço novo daquele contexto | Anticorrupção + CDC | Debezium para RabbitMQ; API do legado só via ingress interno (ACL) |
 | Serviço novo | Legado, enquanto houver leitor antigo | Anticorrupção | Evento traduzido para a API antiga. Sem dual-write síncrono |
 | Cadastro | Matrícula, frequência, notas, avaliação, documentos | Cliente-fornecedor | Evento de mestre e API de consulta do cadastro |
@@ -78,7 +78,7 @@ O corte não é “um deploy por tela” nem “um processo para o diário intei
 | Recorte | Decisão | Critério |
 |---|---|---|
 | Frequência e notas | Dois microsserviços, `svc-frequencia` e `svc-notas` | Pico diário de chamada contra janela de avaliação; volume de centenas de milhões de linhas só na frequência; um deploy ou um pool de nota não pode derrubar a chamada da manhã. A Fase 2 corta os dois na mesma coorte: a escola vê um diário. A escala, depois do corte, é independente |
-| Emissão e validação pública | Dois microsserviços, `svc-documentos` e `svc-validacao` | Emissão é CPU, fila e dado completo, autenticada. Validação é leitura pública, dado mínimo, cacheável no CloudFront, com ameaça de internet. Rajada de QR não abre conexão no banco que assina PDF, e o WeasyPrint saturado não tira do ar a página de fé pública. As duas sobem na Fase 4, porque o código nasce com o documento |
+| Emissão e validação pública | Dois microsserviços, `svc-documentos` e `svc-validacao` | Emissão é CPU, fila e dado completo, autenticada. Validação é leitura pública, dado mínimo, cacheável no APISIX (proxy-cache), com ameaça de internet. Rajada de QR não abre conexão no banco que assina PDF, e o WeasyPrint saturado não tira do ar a página de fé pública. As duas sobem na Fase 4, porque o código nasce com o documento |
 | Rede, escola, turma, aluno, servidor | Um serviço, `svc-cadastro` | Mesmo mestre, carga baixa a média. Separar aluno colocaria um salto síncrono em toda tela. Se a medição mostrar pico próprio, o pedaço sai como serviço novo a partir do template |
 | Vaga, matrícula, transferência | Um serviço, `svc-matricula` | Um processo e um pico sazonal. A fila virtual é worker com KEDA próprio, mesma imagem |
 | Boletim, fechamento, histórico | Um serviço, `svc-avaliacao` | O fechamento grava boletim e histórico na mesma transação local. O worker de fechamento escala sem escalar a API de leitura |
@@ -108,7 +108,7 @@ Identidade de outro contexto entra como referência (`aluno_id`, `turma_id`), nu
 
 ## APIs
 
-Prefixo `/v1`. Autenticação: bearer JWT emitido pelo Keycloak e validado **uma vez, na borda**, pelo Lambda Authorizer do API Gateway (assinatura, `iss`, `aud`, `exp`, escopo da rota, revogação). O API Gateway sobrescreve os cabeçalhos `X-SME-Sub`, `X-SME-Escolas`, `X-SME-Escopos`, `X-SME-Coorte` e `X-SME-Identity`; este último é uma asserção JWS curta que o middleware Django verifica localmente, sem rede. O serviço não valida JWT nem busca JWKS: decide só a autorização de domínio (lotação na turma, período aberto, escola do aluno). Contrato e modo de contingência no ADR-019. Escrita de matrícula, nota e frequência exige cabeçalho `Idempotency-Key`. GET é seguro para retry. POST de comando unitário é síncrono quando cabe no orçamento de 500 ms. O que estoura esse orçamento, ou é em massa, responde **202** com `Location` do recurso de status.
+Prefixo `/v1`. Autenticação: bearer JWT emitido pelo Keycloak e validado **uma vez, na entrada**, pelo APISIX (assinatura, `iss`, `aud`, `exp`, escopo da rota, revogação). O APISIX descarta qualquer `X-SME-*` vindo do cliente e injeta `X-SME-Sub`, `X-SME-Escolas`, `X-SME-Escopos`, `X-SME-Coorte` e `X-Request-Id`. O middleware Django só aceita esses cabeçalhos quando a chamada chega pela identidade mTLS do gateway (política do Istio ambient); de qualquer outra origem, responde 401. O serviço não valida JWT nem busca JWKS: decide só a autorização de domínio (lotação na turma, período aberto, escola do aluno). Contrato e modo de contingência no ADR-019. Escrita de matrícula, nota e frequência exige cabeçalho `Idempotency-Key`. GET é seguro para retry. POST de comando unitário é síncrono quando cabe no orçamento de 500 ms. O que estoura esse orçamento, ou é em massa, responde **202** com `Location` do recurso de status.
 
 | Serviço | Verbo e rota | Modo | Idempotência |
 |---|---|---|---|
@@ -128,7 +128,7 @@ Prefixo `/v1`. Autenticação: bearer JWT emitido pelo Keycloak e validado **uma
 | Avaliação | `GET /v1/historicos/{alunoId}` | Síncrono | n/a |
 | Documentos | `POST /v1/documentos` | 202 | Obrigatória |
 | Documentos | `GET /v1/documentos/{id}` | Síncrono, status e link do PDF | n/a |
-| Validação | `GET /v1/validacao/{codigo}` | Síncrono, público, dado mínimo, cacheável no CloudFront | n/a |
+| Validação | `GET /v1/validacao/{codigo}` | Síncrono, público, dado mínimo, cacheável no APISIX | n/a |
 | Relatórios | `POST /v1/relatorios` | 202 | Obrigatória |
 | Relatórios | `GET /v1/relatorios/{id}` | Síncrono | n/a |
 | Cadastro | `GET /v1/escolas`, `/v1/turmas`, `/v1/alunos/{id}` | Síncrono, cacheável | n/a |
@@ -136,7 +136,7 @@ Prefixo `/v1`. Autenticação: bearer JWT emitido pelo Keycloak e validado **uma
 
 A lista é o contrato ilustrativo dos casos que carregam pico ou prazo. CRUD óbvio segue o mesmo padrão e o mesmo OpenAPI, sem ganhar seção própria.
 
-Erro de domínio (período fechado, vaga esgotada, aluno fora da turma) é 409 ou 422 com código estável, para a tela mostrar mensagem de escola e não “erro interno”. 401 (sem token, token inválido, expirado ou revogado) e 403 por escopo de rota saem da borda, sem tocar o serviço. 403 de domínio (professor fora da turma, escola errada) sai do serviço. 429 traz `Retry-After` e, na matrícula, a posição da fila virtual.
+Erro de domínio (período fechado, vaga esgotada, aluno fora da turma) é 409 ou 422 com código estável, para a tela mostrar mensagem de escola e não “erro interno”. 401 (sem token, token inválido, expirado ou revogado) e 403 por escopo de rota saem do APISIX, sem tocar o serviço. 403 de domínio (professor fora da turma, escola errada) sai do serviço. 429 traz `Retry-After` e, na matrícula, a posição da fila virtual.
 
 ## Eventos de domínio
 
@@ -209,14 +209,14 @@ Regra de dependência: `api` e `consumers` chamam `application`; `application` c
 
 O template também crava o contrato operacional, igual em todos:
 
-- **Doze fatores.** Configuração por ambiente, sem segredo na imagem. Processo stateless: a sessão fica no cliente e no Keycloak, não no pod. PostgreSQL, RabbitMQ, Redis e o endpoint S3 entram por URL e por variável de ambiente. Log no stdout. O mesmo chart sobe em dev e em produção.
+- **Doze fatores.** Configuração por ambiente, sem segredo na imagem. Processo stateless: a sessão fica no cliente e no Keycloak, não no pod. PostgreSQL, RabbitMQ, Redis e o endpoint S3 do Ceph RGW entram por URL e por variável de ambiente. Log no stdout. O mesmo chart sobe em dev e em produção.
 - **Dois Deployments, uma imagem.** `web` (Gunicorn, HPA por CPU e por latência) e `worker` (Celery, KEDA por profundidade de fila e por cron do calendário). O worker escala sem escalar a API, e o contrário também. Não existe worker Celery compartilhado entre microsserviços.
 - **Probes.** Liveness e readiness (`django-health-check`) em cada Deployment. Readiness sai do balanceamento antes de o pod receber tráfego. Sem afinidade de sessão.
 - **Banco só seu.** Database-per-service. Sem connection string do vizinho.
 - **Pipeline só seu.** CI no GitLab (por repositório ou por pasta, com regra de path), imagem no Harbor, Application do Argo CD e canário próprios. Subir nota não reconstrói frequência.
 - **Saída só por contrato.** REST `/v1` ou evento (outbox → RabbitMQ). OpenAPI no CI e teste de contrato contra quem já consome.
 
-Filas nomeadas por serviço, para o bulkhead ter onde se agarrar: `frequencia.lote`, `notas.lote`, `matricula.admissao`, `avaliacao.fechamento`, `documentos.alta`, `relatorios.baixa`, `outbox.<serviço>`. KEDA escala o worker daquele serviço pela fila dele. Relatório não pega worker de documento. Validação pública não tem fila de PDF: é API de leitura, com cache no CloudFront.
+Filas nomeadas por serviço, para o bulkhead ter onde se agarrar: `frequencia.lote`, `notas.lote`, `matricula.admissao`, `avaliacao.fechamento`, `documentos.alta`, `relatorios.baixa`, `outbox.<serviço>`. KEDA escala o worker daquele serviço pela fila dele. Relatório não pega worker de documento. Validação pública não tem fila de PDF: é API de leitura, com cache no APISIX.
 
 | Serviço | O que o worker deste serviço faz | O que continua no mesmo processo |
 |---|---|---|
@@ -225,7 +225,7 @@ Filas nomeadas por serviço, para o bulkhead ter onde se agarrar: `frequencia.lo
 | `svc-frequencia` | Lote que não coube no request; relay | Só frequência |
 | `svc-notas` | Lote que não coube no request; relay | Só nota |
 | `svc-avaliacao` | Fechamento de bimestre; consolidação; relay | Boletim, fechamento e histórico |
-| `svc-documentos` | PDF (WeasyPrint), assinatura (pyHanko), gravação no Amazon S3 (bucket `documentos`, Object Lock, SSE-KMS; `django-storages`), aviso de emissão, relay | Certificado e declaração. Não atende código público |
+| `svc-documentos` | PDF (WeasyPrint), assinatura (pyHanko), gravação no Ceph RGW pela API S3 (bucket `documentos`, Object Lock, cifra no servidor; `django-storages` com boto3), aviso de emissão, relay | Certificado e declaração. Não atende código público |
 | `svc-validacao` | Consumidor que projeta o código. Sem worker de CPU | Só a consulta pública |
 | `svc-relatorios` | Extração; carga do mart | Mart, Censo e gerencial |
 
@@ -291,7 +291,7 @@ CREATE INDEX ix_freq_escola_dia_2026
 | Escola ou regional olha o dia | `(escola_id, aula_em)` | Operação do dia, dentro do ano |
 | Varredura por intervalo na prestação de contas | BRIN em `aula_em` na partição, se a inserção for cronológica | Índice pequeno para leitura analítica; não substitui o btree do lançamento |
 
-`statement_timeout` no OLTP de frequência e no de notas fica na casa de 2 s **[orçamento inicial]**. Consulta de Censo não roda nessas roles. Autovacuum é por partição. Ano encerrado: detach e arquivamento quando o jurídico cravar a guarda. Backup e PITR são pgBackRest, repositório no Amazon S3 (`backups`, cifra do pgBackRest e SSE-KMS; na Fase 0, no repositório que a infra já opera); detalhe de réplica síncrona e de RPO em [05-arquitetura-infraestrutura.md](05-arquitetura-infraestrutura.md).
+`statement_timeout` no OLTP de frequência e no de notas fica na casa de 2 s **[orçamento inicial]**. Consulta de Censo não roda nessas roles. Autovacuum é por partição. Ano encerrado: detach e arquivamento quando o jurídico cravar a guarda. Backup e PITR são do CloudNativePG (plugin Barman Cloud), com base e WAL no bucket `backups` do Ceph RGW, cifrado; o legado usa pgBackRest para o mesmo RGW; detalhe de réplica síncrona e de RPO em [05-arquitetura-infraestrutura.md](05-arquitetura-infraestrutura.md).
 
 Tamanho de ordem de grandeza **[Assunção]**: linha estreita, da ordem de uma centena de bytes úteis, leva a heap na casa de uma centena de GB por ano letivo antes de índice e bloat. Cabe em PostgreSQL particionado. Não cabe como uma tabela única com relatório em cima.
 
@@ -310,16 +310,16 @@ Cadeia síncrona de serviço em serviço fica proibida além de um salto, e esse
 
 ## Resiliência no nível da aplicação
 
-A borda faz a sua parte (WAF, rate limit por IP e por token, throttling por rota, autenticação) e o ingress interno faz api-breaker até o legado. O serviço não delega a própria correção à borda.
+O APISIX faz a sua parte (WAF, rate limit por IP e por token, limite por rota, autenticação, api-breaker até o legado). O serviço não delega a própria correção ao gateway.
 
 | Mecanismo | Regra de aplicação |
 |---|---|
-| Timeout | Curto em toda saída. Orçamento inicial: legado 1 s; salto síncrono entre serviços 500 ms; corte no ALB/ingress na API síncrona 3 s leitura e 5 s escrita curta (o API Gateway HTTP API corta em 30 s, que é teto, não orçamento). A meta de p95 está bem abaixo do corte. Calibrar no k6 e convergir com o documento 10 |
+| Timeout | Curto em toda saída. Orçamento inicial: legado 1 s; salto síncrono entre serviços 500 ms; corte na APISIX na API síncrona 3 s leitura e 5 s escrita curta (`timeout` por rota; o teto global do gateway fica em 30 s, que é teto, não orçamento). A meta de p95 está bem abaixo do corte. Calibrar no k6 e convergir com o documento 10 |
 | Retry | Só em operação idempotente. Backoff exponencial com jitter. No máximo duas retentativas no caminho do usuário, e só se ainda couber no orçamento. 4xx não se tenta de novo, exceto 408 e 429 respeitando `Retry-After` |
 | Idempotência | `Idempotency-Key` obrigatória no POST de matrícula, nota e frequência. Espelho em Redis para resposta rápida; unicidade no PostgreSQL como barreira durável. Queda do cache não duplica lançamento |
 | Circuit breaker | `pybreaker` no cliente da ACL para o legado. Aberto, a chamada falha rápido e o caso de uso segue o plano de degradação (fila, ou mensagem clara). O APISIX interno também quebra upstream do legado com api-breaker |
 | Bulkhead | Pool de conexão por serviço; cluster próprio para frequência, notas e matrícula; API e worker do mesmo serviço com HPA separados; filas Celery por serviço, documento legal na frente de relatório |
-| Rate limit | Por IP e por token no AWS WAF; por rota no throttling do API Gateway; **por escola no serviço**, com contador no Redis (o WAF não enxerga claims). Número fino sai do baseline da Fase 0, não de um chute neste documento |
+| Rate limit | Por IP, por token e por rota no APISIX (`limit-req`, `limit-count` com contador no Redis); **por escola no serviço**, com contador no Redis (a regra de escola é de domínio). Número fino sai do baseline da Fase 0, não de um chute neste documento |
 | Degradação | Write path saturado: leituras seguem em cache e réplica; lançamento que não couber volta 202 e o cliente mantém o rascunho. Banner de “em fila”, não tela branca |
 | Fila virtual | Matrícula online admite um máximo de processamentos em voo. O excedente espera com posição visível |
 
@@ -327,7 +327,7 @@ Tarefa Celery esgota tentativa e cai na DLQ. Documento legal gera alerta. Relat�
 
 ## Frontend React
 
-Um SPA, modular por feature, em React, TypeScript e Vite. O build é estático. O CloudFront o serve a partir de um bucket S3 com Origin Access Control. A área logada não pede SSR nem um farm Node: o que a escola precisa é formulário, rascunho offline e code splitting. A página pública de validação é rota do mesmo build, com o mínimo de dado. Na Fase 0, antes da borda AWS, o APISIX entrega o mesmo artefato.
+Um SPA, modular por feature, em React, TypeScript e Vite. O build é estático, empacotado numa imagem nginx não privilegiada, publicada no Harbor e entregue pelo Argo CD como qualquer serviço; o APISIX o serve com cache longo nos arquivos com hash no nome. A área logada não pede SSR nem um farm Node: o que a escola precisa é formulário, rascunho offline e code splitting. A página pública de validação é rota do mesmo build, com o mínimo de dado. É o mesmo artefato em todos os ambientes.
 
 ```text
 src/
@@ -360,11 +360,11 @@ src/
 | Auth | Authorization Code com PKCE, `oidc-client-ts`, cliente público no Keycloak. Access token curto, em memória. O refresh não vai para `localStorage`: XSS no SPA legado, enquanto ele existir, não pode ler token de longa duração. Mesmo domínio e mesmo realm: um login só para os dois SPAs |
 | Offline | Rascunho de nota e frequência no IndexedDB, via Dexie. A `Idempotency-Key` nasce no primeiro save local e vai no POST. O evento `online` dispara o reenvio. Período fechado devolve 409 e o rascunho vira pendência visível |
 | Flag | Unleash liga a rota nova por escola ou regional no cutover |
-| Telemetria | OpenTelemetry Web e Grafana Faro no SPA, com Web Vitals (LCP, INP, CLS). O trace segue o contexto W3C até a borda e o serviço. Painel e gate de corte: [12-observabilidade-migracao.md](12-observabilidade-migracao.md) |
+| Telemetria | OpenTelemetry Web e Grafana Faro no SPA, com Web Vitals (LCP, INP, CLS). O trace segue o contexto W3C até o APISIX e o serviço. Painel e gate de corte: [12-observabilidade-migracao.md](12-observabilidade-migracao.md) |
 
-Os dois frontends são React, e cada página carrega um só. Quem decide é o behavior do CloudFront: o caminho já cortado serve o SPA novo no S3, o caminho antigo serve o SPA legado. Na Fase 0 o APISIX faz o mesmo papel. Navegação por link, carga de página inteira. Mesmo domínio, mesmo Keycloak, mesmo cabeçalho visual. Componente de `shared/ui` pode nascer de um componente do legado e passar a viver no design system: isso é reaproveitamento de código no repositório novo. A avaliação de por que a federação, mesmo fácil com os dois lados em React, continua recusada está em [07-avaliacao-microfrontend.md](07-avaliacao-microfrontend.md).
+Os dois frontends são React, e cada página carrega um só. Quem decide é a rota do APISIX: o caminho já cortado serve o SPA novo, o caminho antigo serve o SPA legado. Navegação por link, carga de página inteira. Mesmo domínio, mesmo Keycloak, mesmo cabeçalho visual. Componente de `shared/ui` pode nascer de um componente do legado e passar a viver no design system: isso é reaproveitamento de código no repositório novo. A avaliação de por que a federação, mesmo fácil com os dois lados em React, continua recusada está em [07-avaliacao-microfrontend.md](07-avaliacao-microfrontend.md).
 
-O corte de backend de uma rota pode preceder a troca da tela. A tela do SPA legado passa a chamar `/v1` pela borda até a rota do SPA novo entrar. Os dois deploys não precisam sair no mesmo dia. Precisam sair na mesma rota, quando o contrato estabilizar.
+O corte de backend de uma rota pode preceder a troca da tela. A tela do SPA legado passa a chamar `/v1` pelo APISIX até a rota do SPA novo entrar. Os dois deploys não precisam sair no mesmo dia. Precisam sair na mesma rota, quando o contrato estabilizar.
 
 O miolo do diário (tela React e os microsserviços `svc-frequencia` e `svc-notas`, cada um com as camadas do template) é o **03 C4 Componentes — Diário (React + Django)**. O caminho de lançar nota é o **10 Fluxo: lançamento de notas**. Os dois estão na [galeria de diagramas](../README.md#diagramas).
 
@@ -382,4 +382,4 @@ O legado não ganha liberdade para chamar tabela nova. Ou consome `/v1` pela ACL
 
 ## O que a aplicação exige da plataforma
 
-Liveness e readiness (`django-health-check`) em cada Deployment, para o rollout e para o balanceador tirarem o pod do tráfego. HPA da API e KEDA do worker são por serviço. Log estruturado com o mesmo correlation id que a borda injeta (`$context.requestId` do API Gateway propagado como `traceparent`/`X-Request-Id`). Cada serviço Django entra com OpenTelemetry (SDK e auto-instrumentação) até o PostgreSQL e até o publish da outbox. Métrica RED por rota. O SPA React envia trace e Web Vitals por OpenTelemetry Web e Grafana Faro, no mesmo contexto W3C. Sem isso, canary é só um percentual cego, e corte de strangler não tem go/no-go. Baseline, painel legado × novo × borda, SLO e gatilho de rollback: [12-observabilidade-migracao.md](12-observabilidade-migracao.md). Metas de produto (p95, disponibilidade) continuam em [10-nao-funcionais-performance-ha-seguranca.md](10-nao-funcionais-performance-ha-seguranca.md).
+Liveness e readiness (`django-health-check`) em cada Deployment, para o rollout e para o balanceador tirarem o pod do tráfego. HPA da API e KEDA do worker são por serviço. Log estruturado com o mesmo correlation id que o APISIX injeta (`X-Request-Id` e `traceparent`, pelo plugin `request-id` e `opentelemetry`). Cada serviço Django entra com OpenTelemetry (SDK e auto-instrumentação) até o PostgreSQL e até o publish da outbox. Métrica RED por rota. O SPA React envia trace e Web Vitals por OpenTelemetry Web e Grafana Faro, no mesmo contexto W3C. Sem isso, canary é só um percentual cego, e corte de strangler não tem go/no-go. Baseline, painel legado × novo × entrada, SLO e gatilho de rollback: [12-observabilidade-migracao.md](12-observabilidade-migracao.md). Metas de produto (p95, disponibilidade) continuam em [10-nao-funcionais-performance-ha-seguranca.md](10-nao-funcionais-performance-ha-seguranca.md).

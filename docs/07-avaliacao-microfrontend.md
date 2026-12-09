@@ -1,12 +1,12 @@
 # Avaliação de microfrontend
 
-**Resumo.** Microfrontend foi avaliado como restrição do case (R4) e a decisão é não adotar. Com um squad de produto, 1–2 pessoas de frontend e escolas em máquina fraca e rede ruim, o custo de composição, de bundle e de governança pesa mais do que deploy independente de tela. O alvo é um SPA React modular por feature, com fronteira de import que deixa uma cisão futura possível. Durante a migração, o SPA React legado e o SPA React novo convivem por rota na borda (behaviors do CloudFront e rotas do API Gateway; APISIX na Fase 0): isso é strangler, não microfrontend em runtime. Os dois lados já são React, então Module Federation seria tecnicamente fácil, e mesmo assim não compensa. Diagramas oficiais: ver a [galeria de diagramas](../README.md#diagramas).
+**Resumo.** Microfrontend foi avaliado como restrição do case (R4) e a decisão é não adotar. Com um squad de produto, 1–2 pessoas de frontend e escolas em máquina fraca e rede ruim, o custo de composição, de bundle e de governança pesa mais do que deploy independente de tela. O alvo é um SPA React modular por feature, com fronteira de import que deixa uma cisão futura possível. Durante a migração, o SPA React legado e o SPA React novo convivem por rota no APISIX, a fachada de entrada: isso é strangler, não microfrontend em runtime. Os dois lados já são React, então Module Federation seria tecnicamente fácil, e mesmo assim não compensa. Diagramas oficiais: ver a [galeria de diagramas](../README.md#diagramas).
 
 ## Decisão
 
 Não adotar microfrontend como arquitetura alvo nem como mecanismo de migração. O registro formal é o ADR-005 em [09-trade-offs-e-adrs.md](09-trade-offs-e-adrs.md). O texto abaixo é a avaliação que sustenta esse ADR, para a banca ver o raciocínio e não só a conclusão.
 
-O frontend alvo é um único **SPA React modular por feature** (TypeScript, Vite), com pastas por contexto (`src/features/matricula`, `src/features/diario` e as demais), lazy routes, code splitting do Vite, design system em `src/shared/ui` e regra de fronteira no ESLint. A troca do SPA legado é rota a rota, no mesmo calendário do strangler dos serviços Django ([08-plano-migracao-strangler.md](08-plano-migracao-strangler.md)). Estrutura, bibliotecas e hospedagem em S3 + CloudFront: [04-arquitetura-aplicacao.md](04-arquitetura-aplicacao.md).
+O frontend alvo é um único **SPA React modular por feature** (TypeScript, Vite), com pastas por contexto (`src/features/matricula`, `src/features/diario` e as demais), lazy routes, code splitting do Vite, design system em `src/shared/ui` e regra de fronteira no ESLint. A troca do SPA legado é rota a rota, no mesmo calendário do strangler dos serviços Django ([08-plano-migracao-strangler.md](08-plano-migracao-strangler.md)). Estrutura, bibliotecas e hospedagem no nginx do SPA atrás da APISIX: [04-arquitetura-aplicacao.md](04-arquitetura-aplicacao.md).
 
 ## O que foi examinado
 
@@ -32,8 +32,8 @@ O contexto que julga o ganho é fixo: **[Assunção]** ~8–10 pessoas, sendo 1 
 | Deploy independente de cada pedaço de UI | Fraco | Um squad de produto convive com um artefato de frontend, canary e feature flag (Unleash). Deploy independente já existe onde dói: no serviço Django de cada contexto |
 | Autonomia de times | Não | Não há squads de frontend com calendário de release em conflito. Há 1–2 pessoas de frontend no mesmo squad, em cima do mesmo domínio |
 | Isolamento de falha | Parcial, e no lugar errado | Um bug de lançamento de nota não pode derrubar a chamada: isso o backend já separa (`svc-notas` e `svc-frequencia` são microsserviços diferentes). Na UI, error boundary por rota cobre o caso. Isolar runtime JS não protege o prazo legal |
-| Tecnologias heterogêneas | Não | Legado e novo são React. A borda (behavior do CloudFront / rota do API Gateway) troca o SPA inteiro por rota. Não há segundo framework para acomodar na mesma página |
-| Migração incremental | Já atendido de outro jeito | O strangler pede troca por rota, com volta por flag. MFE acrescentaria uma camada de composição em cima de um problema que a borda (CloudFront + API Gateway) já corta |
+| Tecnologias heterogêneas | Não | Legado e novo são React. A rota do APISIX troca o SPA inteiro por caminho. Não há segundo framework para acomodar na mesma página |
+| Migração incremental | Já atendido de outro jeito | O strangler pede troca por rota, com volta por flag. MFE acrescentaria uma camada de composição em cima de um problema que o APISIX já corta |
 
 Nenhum ganho clássico é zero. Deploy independente de UI seria agradável. Ele não paga a conta no porte atual. O isolamento que a rede precisa é o do write path e o da fila de documento, desenhados em [04-arquitetura-aplicacao.md](04-arquitetura-aplicacao.md), não um bundle JS separado para o boletim.
 
@@ -84,10 +84,10 @@ Sensibilidade: o critério em que o modular tira nota 2 é autonomia de deploy. 
 
 Notas que merecem defesa curta, para não parecerem gosto:
 
-- Modular tira 4 no desempenho, não 5, porque o runtime do React permanece no caminho crítico da escola. Code splitting por rota, orçamento de bundle no CI e cache longo no CloudFront são a mitigação.
-- Modular tira 4 na migração, não 5, porque o artefato novo é um só. A convivência com o SPA legado mora na borda, não dentro do Vite.
+- Modular tira 4 no desempenho, não 5, porque o runtime do React permanece no caminho crítico da escola. Code splitting por rota, orçamento de bundle no CI e cache longo no APISIX e no navegador (arquivos com hash) são a mitigação.
+- Modular tira 4 na migração, não 5, porque o artefato novo é um só. A convivência com o SPA legado mora no APISIX, não dentro do Vite.
 - Modular tira 3 no isolamento: error boundary por rota, sem processo separado. Suficiente para UI; o isolamento forte está no serviço.
-- Module Federation tira 3 na migração. Com o legado também em React, federar seria tecnicamente fácil, e a nota não sobe por isso: o strangler troca a página inteira na borda. Facilidade de compartilhar dependência não é motivo para compor em runtime.
+- Module Federation tira 3 na migração. Com o legado também em React, federar seria tecnicamente fácil, e a nota não sobe por isso: o strangler troca a página inteira no APISIX. Facilidade de compartilhar dependência não é motivo para compor em runtime.
 - Split vertical tira 5 na migração porque cada área é um link. Tira 4 no desempenho porque o bundle de cada app é pequeno, com reload completo ao trocar de área.
 
 ## A convivência dos dois SPAs React não é microfrontend
@@ -96,12 +96,12 @@ Durante a migração os dois frontends existem. Os dois são React. O mecanismo:
 
 | Aspecto | Como é | Como não é |
 |---|---|---|
-| Roteamento | Behavior do CloudFront manda o caminho novo para o estático React no S3 e o caminho antigo para o SPA legado (na Fase 0, o APISIX faz o mesmo) | Não há shell carregando remoto |
+| Roteamento | A rota do APISIX manda o caminho novo para o nginx do SPA React novo e o caminho antigo para o SPA legado | Não há shell carregando remoto |
 | Navegação | Link, carga de página inteira, um bundle ou o outro | Não há Module Federation nem single-spa |
 | Identidade | Mesmo domínio, mesmo realm Keycloak, um login só | Não há ponte de token entre runtimes na mesma página |
 | Cara | Mesmo cabeçalho visual. Componente do legado pode ser extraído para `src/shared/ui` no repositório novo | Não há design system injetado em runtime de um app no outro |
 | Duração | Temporário, até a Fase 5 remover o SPA legado | Não é arquitetura alvo |
-| Volta | Flag e rota na borda | Não é “desligar um remoto” |
+| Volta | Flag e rota no APISIX | Não é “desligar um remoto” |
 
 Chamar isso de microfrontend inflaria o vocabulário e empurraria a equipe a introduzir composição em runtime “já que os dois existem”. Os dois existem **em momentos diferentes da navegação**, não na mesma página. Quando a última rota sair do SPA legado, o behavior some. Não fica um shell para manter.
 
@@ -111,7 +111,7 @@ O corte de API pode preceder a troca da tela: a rota do SPA legado passa a falar
 
 Legado e novo em React tiram o argumento de “dois frameworks na mesma página”. O `shared` do React poderia ser um só, e um componente do legado caberia num remoto sem reescrever o modelo de UI. O custo que resta é o que o porte não paga.
 
-Cada feature remota pede pipeline, versão de dependência alinhada, tratamento de remoto fora do ar e um shell permanente. O rascunho offline, a turma selecionada e a sessão OIDC viram protocolo entre apps. Na rede da escola, a página espera o shell e o remoto antes de mostrar o diário. O time tem 1–2 pessoas de frontend, não um squad por contexto. O deploy independente que importa já está no serviço Django. A borda já corta a migração por rota, com página inteira, sem composição. Federar porque é tecnicamente fácil seria pagar a operação de microfrontend para um ganho que o organograma não tem.
+Cada feature remota pede pipeline, versão de dependência alinhada, tratamento de remoto fora do ar e um shell permanente. O rascunho offline, a turma selecionada e a sessão OIDC viram protocolo entre apps. Na rede da escola, a página espera o shell e o remoto antes de mostrar o diário. O time tem 1–2 pessoas de frontend, não um squad por contexto. O deploy independente que importa já está no serviço Django. O APISIX já corta a migração por rota, com página inteira, sem composição. Federar porque é tecnicamente fácil seria pagar a operação de microfrontend para um ganho que o organograma não tem.
 
 ## Portas abertas, e quando reabrir a decisão
 
@@ -127,17 +127,17 @@ Gatilhos objetivos para reavaliar, todos eles, não um sentimento de “o mercad
 
 1. **Mais de 3 squads de frontend** com deploy independente bloqueado pelo app único, quando o canary e o Unleash não absorvem o conflito de release.
 2. **Acima de ~150 mil linhas** de frontend, com o modular virando o mesmo tipo de bloqueio que o monolito .NET é hoje.
-3. **Necessidade real de tecnologias heterogêneas** na mesma sessão do usuário, que split por rota na borda não resolva.
+3. **Necessidade real de tecnologias heterogêneas** na mesma sessão do usuário, que split por rota no APISIX não resolva.
 
 Enquanto nenhum gatilho disparar, reabrir MFE é ADR novo, com a matriz refeita. Não é experimentação lateral em produção.
 
 ## Por que React
 
-A restrição R3 fixa Django no servidor. O frontend é escolha da proposta, e a escolha é permanecer em React: React, TypeScript e Vite, num SPA modular por feature, servido por S3 + CloudFront.
+A restrição R3 fixa Django no servidor. O frontend é escolha da proposta, e a escolha é permanecer em React: React, TypeScript e Vite, num SPA modular por feature, servido por nginx no cluster, atrás do APISIX.
 
-O legado já é React. A troca de tela acompanha o strangler no mesmo framework: o time reaproveita conhecimento e componente, o mercado de contratação e o ecossistema são os maiores, e a convivência é rota a rota sem obrigar ninguém a manter duas tecnologias de UI. O behavior do CloudFront decide qual SPA atende cada caminho. Um componente do legado pode ir para `src/shared/ui` como código do app novo, sem ponte de runtime.
+O legado já é React. A troca de tela acompanha o strangler no mesmo framework: o time reaproveita conhecimento e componente, o mercado de contratação e o ecossistema são os maiores, e a convivência é rota a rota sem obrigar ninguém a manter duas tecnologias de UI. A rota do APISIX decide qual SPA atende cada caminho. Um componente do legado pode ir para `src/shared/ui` como código do app novo, sem ponte de runtime.
 
-O risco que se aceita é o bundle: o runtime vai para a escola, em máquina fraca e rede ruim. A mitigação é code splitting por rota, orçamento de bundle no CI e cache longo no CloudFront. O outro risco é o SPA modular virar monolito de pasta. A mitigação é a regra de ESLint no CI, não uma convenção de boa vontade.
+O risco que se aceita é o bundle: o runtime vai para a escola, em máquina fraca e rede ruim. A mitigação é code splitting por rota, orçamento de bundle no CI e cache longo nos arquivos com hash. O outro risco é o SPA modular virar monolito de pasta. A mitigação é a regra de ESLint no CI, não uma convenção de boa vontade.
 
 SvelteKit foi examinado pelo bundle menor e descartado: trocar de framework no meio do strangler custaria a segunda tecnologia de UI, o componente do legado e mercado de contratação, para um ganho de runtime que o code splitting já persegue. Angular e Next.js com SSR foram descartados pelo peso e por um farm Node que a área logada não pede. O registro curto é o ADR-004 em [09-trade-offs-e-adrs.md](09-trade-offs-e-adrs.md).
 
@@ -151,7 +151,7 @@ A rede precisa trocar o SPA React do monolito sem big bang, com um squad de prod
 
 ### Decisão
 
-Não adotar microfrontend. Construir um SPA React modular por feature, com design system interno, code splitting por rota, orçamento de bundle no CI e lint de fronteira. Convivência com o SPA legado apenas por rota na borda (CloudFront na visão alvo; APISIX na Fase 0), temporária, até a Fase 5. Reavaliar somente se um gatilho objetivo disparar: mais de 3 squads de frontend com deploy independente bloqueado, frontend acima de ~150 mil linhas, ou tecnologia heterogênea que a borda não isole.
+Não adotar microfrontend. Construir um SPA React modular por feature, com design system interno, code splitting por rota, orçamento de bundle no CI e lint de fronteira. Convivência com o SPA legado apenas por rota no APISIX, temporária, até a Fase 5. Reavaliar somente se um gatilho objetivo disparar: mais de 3 squads de frontend com deploy independente bloqueado, frontend acima de ~150 mil linhas, ou tecnologia heterogênea que o gateway não isole.
 
 ### Consequências
 
@@ -160,14 +160,14 @@ Positivas:
 - Um pipeline de frontend, um runtime na página, TTI tratável na escola com chunk por rota.
 - Design system em uma versão, com componente que pode nascer do legado.
 - O time gasta calendário em matrícula, diário e documento, não em shell e remoto.
-- A migração incremental continua possível, porque o strangler é na borda e no mesmo framework.
+- A migração incremental continua possível, porque o strangler é no APISIX e no mesmo framework.
 
 Negativas, aceitas:
 
 - Release de frontend é acoplada. Canary do app e flag por rota reduzem o raio, e não dão o isolamento de vários times. Esse isolamento não foi pedido pelo porte atual.
 - Uma cisão futura de squads será um projeto de empacotamento. As fronteiras de pasta e de import existem para esse projeto não reescrever o domínio.
 - Durante a convivência há dois deploys de SPA e esforço no cabeçalho visual. É temporário, até a Fase 5, e menor do que manter um shell de MFE para sempre.
-- O bundle do React é maior do que o de um framework sem runtime. A mitigação é code splitting, orçamento no CI e cache no CloudFront. O resíduo se mede em Web Vitals e não justifica composição em runtime.
+- O bundle do React é maior do que o de um framework sem runtime. A mitigação é code splitting, orçamento no CI e cache longo de arquivos com hash. O resíduo se mede em Web Vitals e não justifica composição em runtime.
 
 ## O que fica de fora desta avaliação
 

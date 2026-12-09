@@ -1,6 +1,6 @@
 # Plataforma Acadêmica SME — Modernização de Sistema Legado
 
-Proposta de arquitetura e plano de modernização para o case **"Modernização de Sistema Legado Monolítico"**, parte do processo seletivo para **Arquiteto de Soluções** (Spassu, cliente SME). O repositório reúne o diagnóstico, a arquitetura-alvo, os trade-offs com 20 ADRs, o plano de migração incremental de ~12 meses, a estratégia de observabilidade, os ganhos e custos estimados e 12 diagramas de arquitetura.
+Proposta de arquitetura e plano de modernização para o case **"Modernização de Sistema Legado Monolítico"**, parte do processo seletivo para **Arquiteto de Soluções** (Spassu, cliente SME). O repositório reúne o diagnóstico, a arquitetura-alvo, os trade-offs com 22 ADRs, o plano de migração incremental de ~12 meses, a estratégia de observabilidade, os ganhos e custos estimados e 12 diagramas de arquitetura.
 
 > Não há código aqui. O entregável é documentação, decisões e desenho arquitetural.
 
@@ -35,35 +35,35 @@ Restrições do edital que a proposta responde explicitamente:
 |---|---|
 | A instituição está migrando a stack para **Python Django** | Oito microsserviços Django 5.2 + DRF, um por subdomínio ([04](docs/04-arquitetura-aplicacao.md)) |
 | **Avaliar ganhos e riscos de microfrontend** | Avaliado com matriz ponderada e **rejeitado** para este contexto, com gatilhos para reavaliar ([07](docs/07-avaliacao-microfrontend.md)) |
-| On-premise e software livre | Serviços e bancos ficam on-prem. As tensões com nuvem e licenças estão declaradas, cada uma com fallback ([02](docs/02-requisitos-e-restricoes.md), [09](docs/09-trade-offs-e-adrs.md)) |
+| On-premise e software livre | **100% on-premise**, nos datacenters da SME, em Kubernetes próprio, e **100% software gratuito**, sem licença paga e sem nuvem pública ([02](docs/02-requisitos-e-restricoes.md), [09](docs/09-trade-offs-e-adrs.md)) |
 | Migração sem big bang | Strangler Fig por domínio, com go/no-go e rollback medidos ([08](docs/08-plano-migracao-strangler.md)) |
 
 ## A proposta em uma página
 
-**Estabilizar primeiro, depois estrangular o monolito por domínio, com uma borda AWS na frente e observabilidade decidindo cada passo.**
+**Estabilizar primeiro, depois estrangular o monolito por domínio, tudo no datacenter da SME, com a APISIX na entrada e observabilidade decidindo cada passo.**
 
-1. **Fase 0 — estabilizar e observar (~60 dias, sem reescrever).** O legado recebe instrumentação OpenTelemetry e uma baseline de volumetria e performance, além de PgBouncer, índices, réplica de leitura para relatórios, cache Redis e APISIX com WAF e rate limiting na frente.
-2. **Microsserviços Django por subdomínio.** São oito serviços: Cadastro, Matrícula, Frequência, Notas, Avaliação, Documentos, Validação pública e Relatórios. Cada um tem PostgreSQL, pipeline, imagem e escala próprios (HPA na API, KEDA nos workers). A integração usa Transactional Outbox → RabbitMQ, e o sincronismo com o legado usa CDC (Debezium) com camada anticorrupção e reconciliação diária.
-3. **Borda AWS.** O caminho é CloudFront + AWS WAF → API Gateway (HTTP API) → Lambda Authorizer → VPC Link → ALB → Direct Connect duplo até o datacenter, com VPN de backup. O token é validado **antes de entrar no cluster**, com JWKS e denylist em ElastiCache for Redis e decisão em cache por 60 s. Os serviços recebem uma asserção de identidade assinada e cuidam só da autorização fina de domínio.
-4. **Frontend React + TypeScript + Vite.** É uma SPA modular por feature, servida por S3 + CloudFront, que substitui o React legado rota a rota. **Sem microfrontend.**
-5. **Objetos no Amazon S3 `sa-east-1`.** Documentos oficiais, backups e assets ficam com Object Lock, SSE-KMS e acesso privado.
-6. **Observabilidade como gate (ADR-020).** O pipeline é OTel → Prometheus, Loki, Tempo e Grafana, junto com CloudWatch e X-Ray da borda. Os números de legado × novo decidem cada corte e cada rollback.
+1. **Fase 0 — estabilizar e observar (~60 dias, sem reescrever).** O legado recebe instrumentação OpenTelemetry e uma baseline de volumetria e performance, além de PgBouncer, índices, réplica de leitura para relatórios, cache Redis e APISIX com WAF e rate limiting na frente. Em paralelo, a plataforma Kubernetes sobe no hardware da SME.
+2. **Microsserviços Django por subdomínio.** São oito serviços: Cadastro, Matrícula, Frequência, Notas, Avaliação, Documentos, Validação pública e Relatórios. Cada um tem PostgreSQL (CloudNativePG), pipeline, imagem e escala próprios (HPA na API, KEDA nos workers). A integração usa Transactional Outbox → RabbitMQ, e o sincronismo com o legado usa CDC (Debezium) com camada anticorrupção e reconciliação diária.
+3. **Plataforma 100% on-premise.** Kubernetes **RKE2** gerido pelo **Rancher**, com entrega por **Argo CD**. Quatro clusters: `prod`, `nao-prod`, `dr` (sítio B) e `gestao`, que concentra Rancher, Argo CD, GitLab CE, Harbor, Vault e a observabilidade central. A entrada é a **APISIX + Coraza** (WAF OWASP CRS) num IP anunciado por BGP pelo Cilium. Ela valida o JWT do Keycloak **antes de qualquer serviço**, com JWKS, denylist e lotação no Redis 8 da entrada e decisão em cache por 60 s, e injeta os cabeçalhos `X-SME-*`. Entre serviços, mTLS do **Istio ambient**: o Django só confia nos cabeçalhos quando quem chama é a APISIX, e cuida só da autorização fina de domínio. Certificados pelo cert-manager (Let's Encrypt no domínio público, PKI do Vault no interno) e DNS pelo ExternalDNS.
+4. **Frontend React + TypeScript + Vite.** É uma SPA modular por feature, servida por nginx atrás da APISIX, que substitui o React legado rota a rota. **Sem microfrontend.**
+5. **Objetos no Ceph RGW (Rook), API S3.** Documentos oficiais, backups e imagens ficam no datacenter, com Object Lock, cifra no servidor e replicação para o sítio B (DR com RTO ≤ 4 h e RPO ≤ 5 min).
+6. **Observabilidade como gate (ADR-020).** Agentes OpenTelemetry e Prometheus agent em cada cluster enviam a Prometheus, Loki, Tempo e Grafana no cluster `gestao`. Os números de legado × novo decidem cada corte e cada rollback.
 
-**Metas:** 99,9% de disponibilidade anual e 99,95% nas janelas críticas. O p95 deve ficar abaixo de 300 ms na leitura e de 500 ms na escrita do diário, com overhead da borda de até 40 ms no p95. Deploy diário sem indisponibilidade e nenhuma licença paga de software.
+**Metas:** 99,9% de disponibilidade anual e 99,95% nas janelas críticas. O p95 deve ficar abaixo de 300 ms na leitura e de 500 ms na escrita do diário, com overhead da entrada de até 15 ms no p95. Deploy diário sem indisponibilidade, nenhuma licença paga de software e nenhum custo de nuvem.
 
 ### Plano de migração (~12 meses)
 
 | Fase | Meses | O que entrega |
 |---|---|---|
-| 0 — Estabilizar e observar | M1–M2 | Pool, índices, réplica, cache, APISIX + WAF, observabilidade no legado e baseline |
-| 1 — Fundação | M2–M3 | CI/CD e GitOps, Keycloak, mensageria, CDC em shadow, feature flags, borda em pass-through, shell React |
+| 0 — Estabilizar e observar | M1–M2 | Pool, índices, réplica, cache, APISIX + WAF, observabilidade no legado e baseline; clusters `gestao` e `nao-prod` |
+| 1 — Fundação | M2–M3 | Cluster `prod` com Ceph e CloudNativePG, GitOps, Vault, Keycloak, RabbitMQ, CDC em shadow, feature flags, autenticação na APISIX, shell React |
 | 2 — Diário | M4–M7 | Frequência e Notas na mesma coorte; piloto em agosto; 100% antes do fechamento do 3º bimestre |
 | 3 — Matrícula | M6–M10 | `svc-matricula` com fila virtual; pré-matrícula de novembro já no novo |
 | 4 — Documentos e Relatórios | M8–M10 | Emissão assíncrona antes do fim de ano; relatórios em réplica/CDC |
 | Freeze + hypercare | M11–M12 | Nenhum corte; matrícula de início de ano no novo, com operação assistida |
 | 5 — Pós-ano 1 | M13–M18 | Avaliação, Cadastro como fonte da verdade, legado somente leitura e depois desligado |
 
-O cronograma supõe um time de **~8–10 pessoas** (1 squad de produto + 2 de plataforma/SRE). Ele depende do tamanho e da senioridade do time e está sujeito a alterações. Ao fim do ano 1, cerca de 70–80% do tráfego já está no novo.
+O cronograma supõe um time de **~8–10 pessoas** (1 squad de produto + 2 de plataforma/SRE). Ele depende do tamanho e da senioridade do time e da chegada do hardware, e está sujeito a alterações. Ao fim do ano 1, cerca de 70–80% do tráfego já está no novo.
 
 **Critérios de go/no-go:** p95 do novo menor ou igual ao do legado e dentro da meta, taxa de 5xx abaixo de 0,5%, lag de CDC abaixo de 30 s, divergência zero na reconciliação e 2 semanas estáveis.
 **Gatilhos de rollback:** 5xx acima de 1% por 5 minutos, p99 acima de 2× a baseline ou lag acima de 5 minutos.
@@ -84,18 +84,18 @@ Os capítulos estão em [`docs/`](docs/) e podem ser lidos direto no GitHub. Os 
 
 | # | Documento | Conteúdo | Pergunta do case que responde |
 |---|---|---|---|
-| 00 | [Sumário executivo](docs/00-sumario-executivo.md) | Resumo da proposta, tensões declaradas, decisões, custo e assunções | Visão geral |
+| 00 | [Sumário executivo](docs/00-sumario-executivo.md) | Resumo da proposta, respostas diretas, decisões, custo e assunções | Visão geral |
 | 01 | [Entendimento e diagnóstico](docs/01-entendimento-e-diagnostico.md) | Contexto, os 7 problemas, causas-raiz, mapa de calor dos módulos, riscos institucionais | Diagnóstico do problema |
-| 02 | [Requisitos e restrições](docs/02-requisitos-e-restricoes.md) | Requisitos funcionais e não funcionais, restrições R1–R4, assunções, inventário de licenças | Restrições tecnológicas |
-| 03 | [Proposta de solução](docs/03-proposta-de-solucao.md) | Princípios, visão em camadas, problema → mecanismo → ganho, borda AWS e compliance | Proposta de arquitetura |
+| 02 | [Requisitos e restrições](docs/02-requisitos-e-restricoes.md) | Requisitos funcionais e não funcionais, restrições R1–R4, assunções, inventário de software e licenças | Restrições tecnológicas |
+| 03 | [Proposta de solução](docs/03-proposta-de-solucao.md) | Princípios, visão em camadas, problema → mecanismo → ganho, Kubernetes e entrada on-prem, conformidade | Proposta de arquitetura |
 | 04 | [Arquitetura de aplicação](docs/04-arquitetura-aplicacao.md) | Bounded contexts, serviços Django, APIs, eventos, outbox, dados por serviço, frontend React | Proposta de arquitetura |
-| 05 | [Arquitetura de infraestrutura](docs/05-arquitetura-infraestrutura.md) | Uso do on-prem existente, borda AWS, DR, GitOps/IaC, estratégias de deploy | Arquitetura e disponibilidade |
-| 06 | [Integração com o legado e híbrido](docs/06-integracao-legado-hybrid.md) | Coexistência (ACL, CDC, reconciliação), strangler pela borda, Direct Connect + VPN, zero trust, LGPD | Integração com legado e on-premise |
+| 05 | [Arquitetura de infraestrutura](docs/05-arquitetura-infraestrutura.md) | RKE2 + Rancher, clusters e pools de nós, Cilium, Rook-Ceph, APISIX, certificados e DNS, DR no sítio B, GitOps/IaC, deploy | Arquitetura e disponibilidade |
+| 06 | [Integração com o legado e híbrido](docs/06-integracao-legado-hybrid.md) | Coexistência (ACL, CDC, reconciliação), strangler na APISIX, conectividade entre sítios, zero trust, LGPD | Integração com legado e on-premise |
 | 07 | [Avaliação de microfrontend](docs/07-avaliacao-microfrontend.md) | Ganhos e riscos, matriz ponderada, decisão de não adotar, SPA React modular | "Avaliar microfrontend" |
 | 08 | [Plano de migração](docs/08-plano-migracao-strangler.md) | ~12 meses no calendário letivo, premissa de time, go/no-go, rollback, pós-ano 1 | Migração incremental sem big bang |
-| 09 | [Trade-offs e ADRs](docs/09-trade-offs-e-adrs.md) | Tabela de trade-offs e 20 registros de decisão | Trade-offs da solução |
+| 09 | [Trade-offs e ADRs](docs/09-trade-offs-e-adrs.md) | Tabela de trade-offs e 22 registros de decisão | Trade-offs da solução |
 | 10 | [Desempenho, disponibilidade e segurança](docs/10-nao-funcionais-performance-ha-seguranca.md) | SLOs, cenários de falha, orçamento de latência, segurança | Performance e alta disponibilidade |
-| 11 | [Ganhos e estimativa de custos](docs/11-ganhos-e-estimativa-custos.md) | Antes → depois, custo da borda AWS, HTTP API × REST, cenários de DR, TCO | Ganhos e custo |
+| 11 | [Ganhos e estimativa de custos](docs/11-ganhos-e-estimativa-custos.md) | Antes → depois, licenças (R$ 0), hardware indicativo, pessoas, TCO | Ganhos e custo |
 | 12 | [Observabilidade da migração](docs/12-observabilidade-migracao.md) | O que medir no legado e no novo, stack, baseline, painéis, critérios de go/no-go e rollback | Disponibilidade e migração segura |
 
 ## Diagramas
@@ -103,12 +103,12 @@ Os capítulos estão em [`docs/`](docs/) e podem ser lidos direto no GitHub. Os 
 Os 12 diagramas foram feitos no Lucidchart e exportados em PNG para [`diagrams/`](diagrams/). Ordem sugerida para apresentação: 01 → 04 → 02 → 05 → 06 → 09 → 10 → 07 → 08. Os diagramas 03, 11 e 12 servem de apoio para perguntas.
 
 ### 01 — C4 Contexto
-Pessoas, sistema Django + React, borda AWS, banco transacional on-premise, objetos no S3 e as tensões com as restrições do edital.
+Pessoas, plataforma Django + React em Kubernetes (RKE2) no datacenter da SME, entrada APISIX + Coraza validando o JWT do Keycloak, sistemas externos e o legado coexistindo pelo Strangler Fig.
 
 ![C4 Contexto](diagrams/01-c4-contexto.png)
 
 ### 02 — C4 Containers
-Borda AWS com ElastiCache for Redis e Amazon S3 `sa-east-1`. No datacenter ficam os oito microsserviços Django com banco próprio, RabbitMQ, Keycloak, OTel Collector, o legado e os workers Celery de cada serviço.
+Pool edge com APISIX + Coraza e Redis 8 da entrada; Istio ambient (mTLS) na frente dos oito microsserviços Django, cada um com seu PostgreSQL (CloudNativePG); RabbitMQ, Debezium, Keycloak, Ceph RGW, o legado em VMs e o cluster `gestao`.
 
 ![C4 Containers](diagrams/02-c4-containers.png)
 
@@ -122,13 +122,13 @@ Nove bounded contexts (identidade no Keycloak e oito microsserviços), relaçõe
 
 ![Mapa de contextos DDD](diagrams/04-mapa-de-contextos-ddd.png)
 
-### 05 — Infraestrutura AWS (borda + on-premise existente)
-Borda Multi-AZ com ElastiCache for Redis e S3 `sa-east-1` com buckets privados, Object Lock, SSE-KMS e endpoint VPC. A ligação com o datacenter existente usa Direct Connect + VPN.
+### 05 — Infraestrutura on-premise (Kubernetes)
+Sítio A com os clusters `prod` (pools edge, app, dados e storage), `nao-prod` e `gestao` (Rancher, Argo CD, GitLab CE, Harbor, Vault e observabilidade central), legado em VMs e sítio B de DR. Certificados pelo cert-manager (Let's Encrypt no público, Vault PKI no interno, istio-csr no mTLS) e DNS pelo ExternalDNS.
 
-![Infraestrutura AWS](diagrams/05-infraestrutura-aws.png)
+![Infraestrutura on-premise](diagrams/05-infraestrutura-on-premise.png)
 
 ### 06 — Integração híbrida
-Direct Connect com VPN de contingência, JWKS do Keycloak para o Authorizer, acesso privado ao S3, Vault para aplicação e PKI e AWS Secrets Manager para a borda.
+Legado em VMs, caminhos de integração (traffic-split da APISIX, Debezium, consumidores anticorrupção, enlace com o sítio B) e a plataforma nova no cluster `prod`, com os controles de segurança de cada camada.
 
 ![Integração híbrida](diagrams/06-integracao-hibrida.png)
 
@@ -138,17 +138,17 @@ Fases e critérios de avanço, da estabilização do legado à visão-alvo.
 ![Plano de migração](diagrams/07-plano-de-migracao.png)
 
 ### 08 — Observabilidade da migração
-Fontes (borda, navegador, Django, legado .NET, banco, filas/CDC, reconciliação) → OTel Collector e CloudWatch/X-Ray → Prometheus, Loki, Tempo → Grafana, com go/no-go e gatilhos de rollback.
+Fontes (entrada APISIX, navegador, Django, legado .NET, banco, filas/CDC, reconciliação) → agentes OTel e Prometheus agent em cada cluster → Prometheus, Loki, Tempo e Grafana no cluster `gestao`, com go/no-go e gatilhos de rollback.
 
 ![Observabilidade da migração](diagrams/08-observabilidade-da-migracao.png)
 
-### 09 — Fluxo: autenticação na borda AWS
-Login com PKCE no Keycloak, decisão em cache no API Gateway, Lambda Authorizer com ElastiCache for Redis, 401/403 respondidos na borda e asserção verificada no serviço.
+### 09 — Fluxo: autenticação na entrada
+Login com PKCE no Keycloak, APISIX valida o JWT com JWKS em cache e consulta denylist e lotação no Redis 8 da entrada, injeta `X-SME-*`; 401/403 respondidos na entrada e o serviço confere o par mTLS do Istio.
 
-![Fluxo de autenticação na borda](diagrams/09-fluxo-autenticacao-borda.png)
+![Fluxo de autenticação na entrada](diagrams/09-fluxo-autenticacao-entrada.png)
 
 ### 10 — Fluxo: lançamento de notas no pico
-A borda autentica; `svc-notas` usa Redis para idempotência, transação curta, outbox e nova tentativa.
+A APISIX autentica na entrada; `svc-notas` usa Redis para idempotência, transação curta, outbox e nova tentativa.
 
 ![Fluxo de lançamento de notas](diagrams/10-fluxo-lancamento-de-notas.png)
 
@@ -158,13 +158,13 @@ CDC com Debezium, camada anticorrupção, prevenção de loop, adapter reverso e
 ![Fluxo de sincronização com o legado](diagrams/11-fluxo-sincronizacao-legado.png)
 
 ### 12 — Fluxo: emissão de documento oficial
-`202 Accepted` em `svc-documentos`, fila prioritária e assinatura PAdES; S3 com Object Lock; `svc-validacao` atende a consulta pública com cache no CloudFront.
+`202 Accepted` em `svc-documentos`, fila prioritária e assinatura PAdES; PDF no Ceph RGW com Object Lock; `svc-validacao` atende a consulta pública com proxy-cache na APISIX.
 
 ![Fluxo de emissão de documento oficial](diagrams/12-fluxo-emissao-documento.png)
 
 ## Decisões principais
 
-O registro completo, com contexto, alternativas e consequências, está nos [20 ADRs](docs/09-trade-offs-e-adrs.md).
+O registro completo, com contexto, alternativas e consequências, está nos [22 ADRs](docs/09-trade-offs-e-adrs.md).
 
 | Decisão | Por quê |
 |---|---|
@@ -174,12 +174,14 @@ O registro completo, com contexto, alternativas e consequências, está nos [20 
 | React + Vite, SPA modular, **sem microfrontend** | O legado já é React, então time e componentes continuam. Microfrontend custaria mais do que entrega para um sistema deste porte e times pequenos |
 | PostgreSQL + PgBouncer + particionamento por ano letivo | Ataca direto a causa das quedas de conexão e o crescimento dos dados, com o banco que o time já conhece |
 | RabbitMQ + outbox + Debezium | Absorve picos e sincroniza com o legado sem dual-write; Kafka fica adiado com gatilho objetivo |
-| Borda AWS com autenticação no gateway | Filtra e autentica antes do datacenter; HTTP API custa ~1/3 do REST. Há fallback APISIX + Keycloak on-prem se a governança exigir 100% on-prem |
-| Terraform e HashiCorp Vault | Maturidade e conhecimento de mercado. A licença BSL tensiona a restrição de software livre; o fallback é OpenTofu e OpenBao |
-| Redis | Padrão de mercado e compatível com django-redis e Celery. O fallback de licença é Valkey |
-| Amazon S3 para objetos | Durabilidade, Object Lock (WORM) e nenhum storage distribuído para operar. O fallback é storage S3-compatível on-prem |
+| 100% on-prem e 100% software gratuito | Decisão do cliente: cumpre as restrições de on-premise e software livre sem asterisco, e dado de aluno nunca sai do prédio. Em troca, a SME opera a plataforma |
+| RKE2 + Rancher + Argo CD | Kubernetes endurecido, gestão multi-cluster aberta e GitOps; duas pessoas de plataforma dão conta |
+| APISIX + Coraza na entrada, confiança por mTLS do Istio | Autenticação, WAF, rate limit e strangler num ponto só, antes dos serviços, tudo na edição aberta. O Django só decide a autorização fina |
+| Terraform e HashiCorp Vault | Maturidade e conhecimento de mercado; BSL 1.1, gratuitos para uso interno. OpenTofu e OpenBao ficam como saída compatível se a licença mudar |
+| Redis Open Source 8 | Padrão de mercado e compatível com django-redis e Celery; AGPLv3, sem obrigação no uso interno sem modificação. Valkey fica como saída |
+| Ceph RGW (Rook) para objetos | API S3, Object Lock (WORM) e replicação para o sítio B, sem nuvem. É a peça de maior custo operacional |
 
-**Custo em ordem de grandeza:** R$ 0 em licenças de software. A borda AWS fica em US$ 2,7–6,7 mil/mês e o S3 em US$ 0,4–1,1 mil/mês. O caminho recomendado (borda + S3 + DR pilot light) custa R$ 0,23–0,58 milhão em 12 meses. Os detalhes e premissas estão em [11](docs/11-ganhos-e-estimativa-custos.md).
+**Custo em ordem de grandeza:** R$ 0 em licenças de software e R$ 0 de nuvem. O custo é hardware: ~40–48 servidores nos dois sítios, na ordem de R$ 3–6 milhões se tudo for comprado novo (R$ 0,6–1,2 milhão/ano amortizado em 5 anos, a cotar), mais datacenter e pessoas. Os detalhes e premissas estão em [11](docs/11-ganhos-e-estimativa-custos.md).
 
 ## Estrutura do repositório
 

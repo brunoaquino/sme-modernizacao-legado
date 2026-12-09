@@ -1,30 +1,30 @@
-# Integração com o legado e extensão híbrida
+# Integração com o legado
 
-**Resumo.** O .NET 6 e os serviços Django convivem atrás de uma fachada só, que estrangula por rota, por escola e por feature flag: o APISIX on-prem na Fase 0 e, a partir da Fase 1, a **borda AWS** (behaviors do CloudFront, rotas do API Gateway e coorte por escola devolvida pelo Lambda Authorizer, aplicada em regra do ALB). A borda autentica o usuário **antes** de o pedido atravessar o Direct Connect; o serviço recebe a identidade pronta. O dado caminha do legado para o novo por CDC (Debezium Server no WAL do PostgreSQL, entregue no RabbitMQ) e volta, enquanto o legado ainda tem consumidor, pelo outbox do serviço novo. Não há escrita dupla síncrona nem SQL cruzado entre bancos. Com a borda AWS, o enlace híbrido vira caminho crítico: dois Direct Connect em locais distintos, VPN de backup e um runbook de contingência que devolve a entrada ao APISIX on-prem.
+**Resumo.** O .NET 6 e os serviços Django convivem atrás de uma fachada só, o **Apache APISIX**, que estrangula por rota, por escola e por feature flag desde a Fase 0. O APISIX autentica o usuário **antes** de o pedido chegar a qualquer serviço; o serviço recebe a identidade pronta, por mTLS. O dado caminha do legado para o novo por CDC (Debezium Server no WAL do PostgreSQL, entregue no RabbitMQ) e volta, enquanto o legado ainda tem consumidor, pelo outbox do serviço novo. Não há escrita dupla síncrona nem SQL cruzado entre bancos. Tudo acontece dentro dos datacenters da SME: não há enlace com nuvem nem dado de aluno fora do prédio.
 
-Diagramas oficiais (Lucid): **06 Integração híbrida**, **09 Fluxo: autenticação na borda** e **11 Fluxo: sincronização com o legado**, na [galeria de diagramas](../README.md#diagramas). Os diagramas de sequência abaixo são apoio desses três.
+Diagramas oficiais (Lucid): **06 Integração com o legado**, **09 Fluxo: autenticação na entrada** e **11 Fluxo: sincronização com o legado**, na [galeria de diagramas](../README.md#diagramas). Os diagramas de sequência abaixo são apoio desses três. *(Os diagramas serão atualizados para esta versão depois da aprovação dos documentos.)*
 
 ## 1. Fachada strangler
 
 Todo acesso de usuário entra por uma fachada única. O cliente — SPA React novo ou SPA React legado — não escolhe o backend.
 
-- **Fase 0:** APISIX em VM, na frente do legado, no ambiente que a SME já opera. Sem AWS.
-- **Fase 1 em diante (visão alvo):** CloudFront → API Gateway → (Lambda Authorizer) → VPC Link → ALB interno → Direct Connect → entrada on-prem → APISIX no Kubernetes on-prem existente, como ingress interno. A fachada strangler passa a ser a borda AWS. Na Fase 1 ela entra em **pass-through** (todas as rotas para o legado), primeiro pela VPN enquanto o Direct Connect não chega, com o APISIX on-prem ainda como entrada principal até o ensaio de carga passar. O desenho dessa fachada é o **06 Integração híbrida**.
-- **Contingência / fallback de compliance:** Route 53 aponta para o IP público on-prem e o APISIX volta a ser fachada completa (JWT, Coraza, rate limit, mesma injeção de `X-SME-*`).
+- **Fase 0:** APISIX na frente do legado, com Coraza (modo detecção), rate limit e métrica. Ele sobe em VM ou já no cluster `prod`, conforme a plataforma estiver pronta; a configuração é a mesma. Todas as rotas vão para o .NET.
+- **Fase 1 em diante:** o mesmo APISIX, no pool `edge` do cluster `prod`, com autenticação no Keycloak ligada, passa a rotear prefixos e coortes para os serviços Django. O desenho é o **06 Integração com o legado**.
+- **Contingência:** perda do sítio A é DR (corte para o APISIX do sítio B, [05](05-arquitetura-infraestrutura.md) seção 6). Não existe outra entrada paralela para manter.
 
 Três granularidades de roteamento, usadas na ordem:
 
 | Granularidade | Mecanismo | Exemplo |
 |---|---|---|
-| Rota | Behavior do CloudFront (estático novo × legado) e rota por prefixo no API Gateway → regra de caminho no ALB | `/api/documentos` vai para o target group de `svc-documentos`; `/api/validacao` vai para `svc-validacao`; frequência e notas têm prefixos próprios. O resto permanece no .NET |
-| Escola ou regional | Flag no **Unleash**; o Lambda Authorizer lê um snapshot da flag no Redis, cruza com a escola do token e devolve `coorte` no contexto; o API Gateway injeta `x-sme-coorte`; o ALB roteia por esse cabeçalho | Diário novo só nas escolas piloto da regional escolhida |
+| Rota | Rota por prefixo no APISIX (SPA novo × legado; API nova × .NET) | `/api/documentos` vai para `svc-documentos`; `/api/validacao` vai para `svc-validacao`; frequência e notas têm prefixos próprios. O resto permanece no .NET |
+| Escola ou regional | Flag no **Unleash**; o plugin de contexto do APISIX lê um snapshot da flag no Redis da entrada, cruza com a escola do token e define a coorte; o `traffic-split` roteia por ela | Diário novo só nas escolas piloto da regional escolhida |
 | Usuário ou percentual | Estratégia da flag, avaliada do mesmo jeito | Canário de 5% depois que a regional piloto estabilizou |
 
-A coorte viaja junto com a decisão de autenticação e fica no cache de 60 s do API Gateway: mudar a flag leva até um minuto para valer, o que é aceitável para corte e para rollback (< 5 min). Se o snapshot do Unleash estiver indisponível, a política durante a migração é **fail-closed para o legado**: a coorte volta `legado` e a rede não é jogada inteira no serviço novo. Depois que um contexto foi aposentado no .NET, a regra daquele prefixo deixa de olhar coorte. Na Fase 0 e no fallback, o mesmo papel é feito pelo APISIX com forward-auth curto ao Unleash.
+A coorte fica no cache de decisão de 60 s do APISIX: mudar a flag leva até um minuto para valer, o que é aceitável para corte e para rollback (< 5 min). Se o snapshot do Unleash estiver indisponível, a política durante a migração é **fail-closed para o legado**: a coorte volta `legado` e a rede não é jogada inteira no serviço novo. Depois que um contexto foi aposentado no .NET, a regra daquele prefixo deixa de olhar coorte.
 
-Rate limit: por IP e por token no AWS WAF, por rota no throttling do API Gateway, por escola no serviço (Redis). O circuit breaker do APISIX interno (`api-breaker`) protege o legado quando ele começar a recusar conexão, para o estouro do .NET não virar timeout em cascata no navegador. O cliente Python usa `pybreaker` nas chamadas que o serviço novo ainda faz ao legado.
+Rate limit: por IP, por token e por rota no APISIX (contadores no Redis da entrada); por escola no serviço (Redis da aplicação). O circuit breaker do APISIX (`api-breaker`) protege o legado quando ele começar a recusar conexão, para o estouro do .NET não virar timeout em cascata no navegador. O cliente Python usa `pybreaker` nas chamadas que o serviço novo ainda faz ao legado.
 
-**Legado e autenticação.** O .NET não conhece o Keycloak no início. Enquanto não for integrado, as rotas legadas na borda usam o authorizer leve (só confere a origem) e o WAF; o login continua sendo o do .NET. Integrar o legado ao Keycloak (OIDC no ASP.NET Core) fecha na Fase 1, antes do piloto de escrita do diário, e só então as rotas legadas passam pelo Lambda Authorizer completo.
+**Legado e autenticação.** O .NET não conhece o Keycloak no início. Enquanto não for integrado, as rotas legadas passam pelo WAF e pelo rate limit do APISIX, e o login continua sendo o do .NET. Integrar o legado ao Keycloak (OIDC no ASP.NET Core) fecha na Fase 1, antes do piloto de escrita do diário, e só então as rotas legadas passam pela autenticação completa do APISIX.
 
 Coexistência de frontends é por rota, no mesmo domínio e no mesmo SSO. Isso é estrangulamento temporário, não microfrontend. A decisão de não adotar microfrontend está no ADR-005 e em [07-avaliacao-microfrontend.md](07-avaliacao-microfrontend.md).
 
@@ -116,41 +116,17 @@ O job também confere o que o CDC deveria ter visto e não viu (buraco de LSN, s
 
 A convivência é monitorada o tempo todo, não só no job diário. O lag do slot de CDC, a idade da outbox, a profundidade da fila e a divergência da reconciliação (legado × novo, por escola e por dia) entram no mesmo painel do corte. O go/no-go de cada coorte exige, entre outros limites, lag de CDC abaixo de 30 s e divergência zero em dado crítico; lag acima de 5 minutos é gatilho de rollback por flag. Números, baseline e o painel estão em [12-observabilidade-migracao.md](12-observabilidade-migracao.md).
 
-## 5. Conectividade on-premises ↔ AWS
+## 5. Conectividade
 
-Com a borda AWS, o enlace híbrido **é caminho crítico**: toda requisição autorizada atravessa VPC Link → ALB → enlace → VIP on-prem. Ele também carrega o tráfego de objeto (WAL e base do pgBackRest e o PDF oficial para o S3, por VPC endpoint) e o JWKS do Keycloak que o authorizer guarda em cache. Se o enlace cair por inteiro, o arquivamento de WAL acumula em disco local e a leitura e a emissão de PDF passam pela VPN até o enlace voltar. Se o Direct Connect cair, o BGP desvia para a VPN. Se os dois caminhos caírem, a borda fica sem origem: Route 53 (health check) aponta o domínio para o IP público on-prem e o APISIX entra no modo de contingência, validando o JWT. O núcleo (Kubernetes on-prem existente e PostgreSQL) não para; o que muda é a porta de entrada. O WAL acumula em disco local, com alerta quando o atraso ameaçar o RPO de 5 minutos.
+Sem nuvem, não há enlace híbrido no caminho da requisição. Ficam três ligações, todas dentro da rede da SME:
 
-| Opção | Custo (ordem de grandeza) | Latência | Banda | SLA | Complexidade | Quando usar |
-|---|---|---|---|---|---|---|
-| **Site-to-Site VPN**, 2 customer gateways, 2 conexões, 4 túneis, BGP | ~US$ 0,05 por conexão-hora (~US$ 70–150/mês nas duas conexões, mais IPv4 público e a tarifa de saída). Tráfego de entrada na AWS não é cobrado | Soma a internet do datacenter; jitter existe. **[Assunção]** dezenas de ms acima do RTT da operadora | Teto nominal 1,25 Gbps por conexão; o prático é o da internet contratada | A AWS responde pelo endpoint. O caminho de internet não tem SLA de ponta a ponta | Baixa. Dias, não meses | **Fase 1** como caminho interino da borda em pass-through; depois, **backup** do Direct Connect |
-| **Direct Connect** dedicado 1 Gbps | Porta AWS ~US$ 0,30/h (~US$ 220/mês) mais DTO menor que o da internet. O circuito da operadora e o cross-connect em São Paulo **não** estão nesse número e costumam ser a maior parcela | Estável, sem jitter de internet | 1 Gbps dedicado | SLA da porta e, à parte, SLA do parceiro | Alta. Prazo de instalação de semanas a meses | **Caminho principal** da borda a partir da Fase 2; contratado na Fase 1 |
-| **Direct Connect + VPN de backup** | Soma das duas linhas | DX no dia a dia; VPN se o circuito cair | 1 Gbps com recuo para internet | SLA de 99,99% com dois DX em locais distintos | Alta, e é o desenho alvo | Dois DX + VPN antes de o pico passar pela borda. DX sozinho troca um risco (internet) por outro (um circuito) |
-| **Transit Gateway** | Attachment da ordem de US$ 0,05/h cada, mais processamento por GB | Um hop a mais | Alta | Gerenciado | Só se justifica com várias VPC ou várias contas | Fora do primeiro desenho. Uma VPC não precisa de TGW |
-| **PrivateLink** | Endpoint por hora por AZ, mais dados | Baixa, sem expor a VPC | Por serviço | Gerenciado | Média | Expor um serviço pontual (validação pública de documento) sem abrir a rede. Não é o tronco entre os dois mundos |
+| Ligação | O que passa | Desenho |
+|---|---|---|
+| Internet → sítio A | Todo acesso de usuário (escolas, famílias, secretaria) | Link da SME com mitigação de DDoS do provedor, firewall de perímetro, VIP do APISIX anunciado por BGP. **[Assunção]** dois links de operadoras distintas, se a SME já tiver |
+| Legado (VMs) ↔ cluster `prod` | Rotas do strangler, CDC, adaptador do legado | Mesma rede do datacenter, em VLANs distintas; mTLS de upstream do APISIX até o .NET; regra de firewall só entre os pares necessários |
+| Sítio A ↔ sítio B | Réplica do PostgreSQL, replicação do Ceph RGW, snapshot do Vault, telemetria de DR | Enlace dedicado entre os prédios, cifrado (IPsec ou WireGuard entre os roteadores, ou MACsec se o equipamento suportar). Banda dimensionada pelo volume de WAL e de objeto medido na Fase 0 **[Assunção]** |
 
-**Recomendação:** contratar **dois Direct Connect de 1 Gbps em locais distintos** já na Fase 1 (o prazo de operadora é o caminho crítico) e subir a **VPN redundante** imediatamente — dois customer gateways no datacenter, em saídas de rede e operadoras distintas se a instituição tiver duas saídas, quatro túneis, BGP. A VPN carrega a borda em pass-through enquanto o DX não chega e vira backup (BGP de menor preferência) depois. O pico de matrícula e de notas só passa pela borda AWS com o DX ativo e com o failover DX → VPN → contingência on-prem ensaiado (ADR-015).
-
-Quatro túneis não são quatro conexões faturadas. Cada conexão Site-to-Site já traz dois túneis. Duas conexões (uma por customer gateway) entregam os quatro túneis.
-
-```mermaid
-flowchart LR
-  subgraph onprem [On-prem existente]
-    rtr1[Roteador de borda 1]
-    rtr2[Roteador de borda 2]
-    vip[Entrada on-prem → APISIX interno]
-  end
-  subgraph aws [VPC sa-east-1]
-    alb[ALB interno]
-    dxgw[DX Gateway / VGW]
-  end
-  alb --> dxgw
-  dxgw ===|DX local 1, BGP preferido| rtr1
-  dxgw ===|DX local 2, BGP preferido| rtr2
-  dxgw -.-|VPN 4 túneis, backup| rtr1
-  dxgw -.-|VPN, backup| rtr2
-  rtr1 --> vip
-  rtr2 --> vip
-```
+Se o enlace entre sítios cair, a produção no sítio A continua; o WAL e a replicação de objeto acumulam e o alerta dispara quando o atraso ameaçar o RPO de 5 minutos.
 
 ## 6. Zero trust
 
@@ -166,7 +142,7 @@ flowchart LR
 | Serviço para serviço | Client credentials | Token curto, audience do serviço destino |
 | Serviço para legado | Client credentials + mTLS até o upstream .NET | O .NET não vê a senha do professor; vê um token de audiência limitada |
 
-Escopo é por contexto e por ação (`notas.lancar`, `frequencia.lancar`, `documento.emitir`, `matricula.efetivar`), não um escopo `admin` reaproveitado. **A borda autentica e confere o escopo da rota; o serviço autoriza o domínio.** O token prova quem é a pessoa e o que ela pode fazer em geral (checado no Lambda Authorizer, antes do cluster); a lotação prova se ela pode lançar nota **naquela** turma, no período aberto (checado no serviço, que conhece a regra). As duas checagens existem, em lugares diferentes, e o serviço não repete a primeira.
+Escopo é por contexto e por ação (`notas.lancar`, `frequencia.lancar`, `documento.emitir`, `matricula.efetivar`), não um escopo `admin` reaproveitado. **A entrada autentica e confere o escopo da rota; o serviço autoriza o domínio.** O token prova quem é a pessoa e o que ela pode fazer em geral (checado no APISIX, antes de qualquer serviço); a lotação prova se ela pode lançar nota **naquela** turma, no período aberto (checado no serviço, que conhece a regra). As duas checagens existem, em lugares diferentes, e o serviço não repete a primeira.
 
 **[Assunção]** Access token na casa de 5 minutos, refresh na casa de horas, com revogação de sessão no Keycloak para desligamento de servidor. O número fino é parâmetro de homologação, não constante de código espalhada.
 
@@ -174,62 +150,56 @@ Escopo é por contexto e por ação (`notas.lancar`, `frequencia.lancar`, `docum
 sequenceDiagram
     actor U as Professor
     participant S as React
-    participant C as CloudFront + WAF
-    participant G as API Gateway
-    participant L as Lambda Authorizer
-    participant V as ElastiCache Redis
-    participant K as Keycloak (on-prem)
+    participant G as APISIX + Coraza
+    participant V as Redis da entrada
+    participant K as Keycloak
     participant D as svc-notas
 
     U->>S: Abre o diário
-    S->>C: /auth: Authorization Code + PKCE
-    C->>G: rota pública /auth (WAF, rate limit por IP)
-    G->>K: VPC Link + Direct Connect
+    S->>G: /auth: Authorization Code + PKCE
+    G->>K: rota pública /auth (WAF, rate limit por IP)
     K-->>S: Access token (5 min) + refresh rotativo
-    S->>C: POST da nota, Bearer, Idempotency-Key
-    C->>G: WAF ok, x-origin-verify
+    S->>G: POST da nota, Bearer, Idempotency-Key
+    G->>G: WAF, rate limit, remove X-SME-* de entrada
     alt decisão em cache (≤ 60 s)
         G->>G: reusa Allow + contexto
     else cache vazio
-        G->>L: invoca (token, rota, origem)
-        L->>V: JWKS por kid, denylist, lotação, coorte
-        L-->>G: Allow/Deny + contexto + asserção JWS
+        G->>G: valida assinatura com JWKS em cache
+        G->>V: denylist, lotação, coorte
     end
     alt Allow
-        G->>D: VPC Link → ALB → DX, cabeçalhos X-SME sobrescritos
-        D->>D: verifica asserção local, lotação na turma, período aberto
+        G->>D: mTLS (identidade do gateway) + X-SME-*
+        D->>D: confere par mTLS, lotação na turma, período aberto
         D-->>U: 200 ou 202
     else Deny
-        G-->>U: 401/403 na borda, nada entra na VPC
+        G-->>U: 401/403 no APISIX, nada chega ao serviço
     end
 ```
 
-O diagrama oficial deste fluxo é o **09 Fluxo: autenticação na borda**, na [galeria de diagramas](../README.md#diagramas). Contrato de cabeçalhos, asserção de identidade e modo de contingência estão nos ADR-017, ADR-018 e ADR-019.
+O diagrama oficial deste fluxo é o **09 Fluxo: autenticação na entrada**, na [galeria de diagramas](../README.md#diagramas). Contrato de cabeçalhos e confiança por mTLS estão nos ADR-017, ADR-018 e ADR-019.
 
 ### 6.2 mTLS e segmentação
 
-- Entre serviços no cluster: **Linkerd**, mTLS automático, política default-deny de meshe quando o squad estiver estável o bastante para ligar. Até lá, default-deny de NetworkPolicy já vale.
-- Entre o APISIX interno e o .NET em VM: mTLS de upstream. O legado não fica em HTTP claro “porque está na mesma VLAN”.
-- Entre a borda AWS e o datacenter: Direct Connect (com MACsec onde houver) ou VPN IPsec, TLS do ALB até o VIP, e o roteador on-prem aceita só os CIDRs das sub-redes do ALB. O ALB aceita só o VPC Link.
-- NetworkPolicy por namespace: o `svc-relatorios` não fala com o primário de frequência nem com o de notas; fala com a réplica de leitura ou com o data mart. O namespace de observabilidade raspa métrica e não abre porta de banco.
-- Na AWS: security group por camada (ENIs do VPC Link e do authorizer, ALB, Redis, endpoint do S3, nó, dado) e NACL grosseira na sub-rede de dados, negando rota de internet. Security group não substitui a identidade da aplicação.
+- Entre serviços no cluster: **Istio em modo ambient**, mTLS automático com identidade SPIFFE por service account, sem sidecar. `AuthorizationPolicy` default-deny: só o APISIX chama a API pública de cada serviço; serviço-a-serviço só nos pares declarados (ADR-014).
+- Entre o APISIX e o .NET em VM: mTLS de upstream. O legado não fica em HTTP claro “porque está na mesma VLAN”.
+- NetworkPolicy do Cilium por namespace, default-deny: o `svc-relatorios` não fala com o primário de frequência nem com o de notas; fala com a réplica de leitura ou com o data mart. O namespace de observabilidade raspa métrica e não abre porta de banco.
+- VLANs separadas para DMZ (pool `edge`), aplicação, dados, storage e gestão. O firewall do datacenter só publica 443 do VIP do APISIX para a internet.
 
 ### 6.3 WAF
 
-Visão alvo: **AWS WAF na distribuição CloudFront** — managed rules (Core, Known Bad Inputs, IP reputation), regra de taxa por IP e por cabeçalho `Authorization`, e exceções explícitas para campos de texto livre da secretaria. O HTTP API do API Gateway não aceita WAF associado; por isso o WAF fica no CloudFront e o API Gateway só aceita chamadas com o cabeçalho secreto de origem. Como o VIP do datacenter deixa de ser publicado na internet, todo acesso passa por esse WAF.
-
-Fase 0 e fallback: **Coraza com OWASP CRS** no APISIX. Nos dois casos, modo detecção na primeira semana e bloqueio depois de log limpo das rotas legítimas. Bloquear no primeiro dia, com o tráfego real da secretaria, gera falso positivo em formulário de nome próprio e de observação de aluno.
+**Coraza com OWASP CRS** no APISIX, para todas as rotas, novas e legadas. Modo detecção na primeira semana e bloqueio depois de log limpo das rotas legítimas. Bloquear no primeiro dia, com o tráfego real da secretaria, gera falso positivo em formulário de nome próprio e de observação de aluno. Paranoia nível 1 de início; sobe por rota sensível (login, validação pública). Ataque volumétrico que satura o link não é problema de WAF: é da mitigação do provedor do link ([10](10-nao-funcionais-performance-ha-seguranca.md)).
 
 ### 6.4 Segredos, cifra e auditoria
 
-| Assunto | On-premises | AWS, se houver |
-|---|---|---|
-| Cofre | HashiCorp Vault, selo local | Secrets Manager só para o que a AWS gerencia (chave privada da asserção de identidade, segredo `x-origin-verify`, senha mestre do RDS) |
-| Injeção | External Secrets Operator | O mesmo operador, SecretStore apontando para o Vault pelo enlace privado (Direct Connect, VPN de backup), para segredo de aplicação. O Vault também emite credencial de curta duração para o S3. Não se duplica a fonte |
-| Rotação | Banco, client secret do Keycloak e chave de assinatura com prazo e runbook | Segredo de origem e chave da asserção rotacionados com sobreposição de `kid`; rotação nativa do RDS |
-| Trânsito | TLS 1.2+ do ALB até o VIP, mTLS dentro | TLS 1.2+ no CloudFront e no API Gateway, TLS no ALB e no DX/VPN; ElastiCache e RDS só com cifra ligada |
-| Repouso | LUKS nos discos das VMs, SSL no PostgreSQL | KMS, chave na região `sa-east-1`, sem réplica de chave para fora do Brasil; SSE-KMS nos buckets S3 e cifra do pgBackRest no backup |
-| Trilha | Log de auditoria de domínio (quem lançou nota, quem emitiu certificado) em tabela append-only e cópia para bucket S3 com Object Lock. Audit device do Vault, evento do Keycloak, access log do APISIX interno | CloudTrail, logs do WAF, access log do API Gateway e log do authorizer (sem token bruto; só `sub` e `jti` com hash), exportados ao Loki |
+| Assunto | Como |
+|---|---|
+| Cofre | **Vault** no cluster `gestao` (3 réplicas, Raft), unseal Shamir com custódia da secretaria ou *transit* a partir do Vault do sítio B |
+| Injeção | External Secrets Operator; nada de segredo em imagem nem em repositório (gitleaks no CI) |
+| Credencial dinâmica | PostgreSQL (role por serviço com TTL), usuário do Ceph RGW, certificados pela PKI intermediária |
+| Rotação | Banco, client secret do Keycloak e chave de assinatura com prazo e runbook; sobreposição de `kid` no JWKS |
+| Trânsito | TLS 1.2+ no APISIX; mTLS dentro do cluster; mTLS até o legado; enlace entre sítios cifrado |
+| Repouso | LUKS nos discos de dados e de storage; cifra no servidor no Ceph RGW; segredos do Kubernetes cifrados no etcd; SSL no PostgreSQL |
+| Trilha | Log de auditoria de domínio (quem lançou nota, quem emitiu certificado) em tabela append-only e cópia para bucket `auditoria` do RGW com Object Lock. Audit device do Vault, evento do Keycloak, access log do APISIX (sem token bruto; só `sub` e `jti` com hash), audit log do Kubernetes e do Rancher, todos no Loki |
 
 Cifra de coluna (CPF, dado de saúde da inclusão) só entra se o DPO pedir. Ela quebra índice e busca, e o disco já cifrado cobre extravio de hardware. Dado sensível de inclusão fica em tabela de acesso restrito, com papel de banco próprio, mesmo sem cifra de coluna.
 
@@ -240,19 +210,16 @@ Boa parte dos titulares é criança ou adolescente. O art. 14 da LGPD exige o me
 | Tema | Posição |
 |---|---|
 | Base legal | Execução de política pública e obrigação legal (art. 7º, II e III). Dado sensível de inclusão, quando existir, tratado à parte, com acesso mínimo (art. 11). **[Assunção]** a base exata é confirmada pelo jurídico da secretaria; a arquitetura não inventa consentimento de marketing onde a base é política pública |
-| Minimização | Coleta limitada à finalidade escolar. Log de acesso sem dado de nota. Responsável só no vínculo necessário. Nenhum uso secundário |
-| Retenção | Histórico, certificado e o que a norma educacional manda guardar permanece. Log técnico e backup de PITR expiram (PITR de 14–30 dias; log operacional de 30 dias, salvo trilha de auditoria de negócio) |
-| Fonte primária | Banco transacional on-premises. A AWS não é sistema de matrícula. **Exceção declarada:** documentos oficiais e backups cifrados ficam no S3 (linha abaixo) |
-| Borda AWS | Termina TLS e processa o pedido em trânsito; guarda só identificadores, lotação e denylist com TTL curto, nunca nota ou token bruto. Exige DPA, região `sa-east-1` e registro da operação; **pré-requisito da Fase 1** |
-| **S3 com documentos e backups** | Documentos oficiais assinados (PDF com nome, filiação, notas e frequência, inclusive de menores) e backups cifrados do banco ficam **armazenados** no S3 `sa-east-1`. Mitigações: SSE-KMS com chave da SME, bucket privado com Block Public Access, acesso só por VPC endpoint e credencial de curta duração (Vault), Object Lock e versionamento, nome de objeto sem dado pessoal, CloudTrail de dados, nenhuma réplica fora do Brasil. Exige DPA, avaliação de impacto, registro da operação e parecer do DPO; **pré-requisito da Fase 1**. Sem o parecer, o objeto fica em storage S3-compatível on-prem |
-| DR na AWS | Backup e réplica cifrados, região São Paulo, sem cópia para outra região. O backup já está no S3; a réplica warm é a parte adicional. É o gap que o brief já marca para o DPO |
-| Passo 2 (EKS/RDS) e bursting que processa aluno | Desligado até parecer específico. Asset estático não espera o parecer |
-| Operador | Quem sustenta o datacenter e, se contratada, a AWS, são operadores. O contrato de nuvem não substitui o registro de operações de tratamento |
+| Minimização | Coleta limitada à finalidade escolar. Log de acesso sem dado de nota. Responsável só no vínculo necessário. Validação pública com o mínimo de dado. Nenhum uso secundário |
+| Retenção | Histórico, certificado e o que a norma educacional manda guardar permanece (Object Lock no RGW com o prazo legal). Log técnico e backup de PITR expiram (PITR de 14–30 dias; log operacional de 30 dias, salvo trilha de auditoria de negócio) |
+| Localização | **Todo dado de aluno fica nos datacenters da SME** (sítios A e B): banco, documento, backup, log e trace. Não há operador de nuvem nem transferência internacional |
+| Operador | Fornecedor de suporte (se contratado) ou de manutenção de hardware que tenha acesso a sistema com dado pessoal entra no registro de operações e assina cláusula de proteção de dados. Acesso remoto só por bastião com sessão gravada |
 | Direitos do titular | Canal da secretaria (acesso, correção). Retificação de nota segue a regra pedagógica, não um “delete” genérico. Eliminação esbarra no prazo legal do histórico: a resposta ao titular explica a guarda, não apaga o boletim por API aberta |
-| Ambiente de teste | Dev sem dado real. Homologação com amostra anonimizada, irreversível, revisada pelo DPO antes do primeiro carga |
+| Ambiente de teste | Dev sem dado real. Homologação com amostra anonimizada, irreversível, revisada pelo DPO antes da primeira carga |
+| Descarte de hardware | Disco de nó desativado é apagado criptograficamente (descarte da chave LUKS) antes de sair do prédio |
 
 A trilha de quem emitiu documento oficial é requisito de órgão de controle e de LGPD ao mesmo tempo. Ela fica no `svc-documentos`, é imutável, e sobrevive ao desligamento do .NET.
 
 ## 8. O que a convivência não faz
 
-Não faz o Django e o .NET gravarem juntos na mesma requisição. Não abre o banco legado para o serviço novo. Não leva o banco transacional nem o processamento de dado de aluno para a AWS só porque o chart cabe lá (os objetos no S3 são exceção declarada e condicionada ao parecer do DPO). Não deixa o enlace híbrido sem redundância agora que ele é caminho crítico: dois DX, VPN e contingência on-prem. Quando o último consumidor do legado desliga, o adaptador, a publication e a outbox daquele contexto saem no mesmo release — convivência deixada para trás é o monolito renascendo em fila.
+Não faz o Django e o .NET gravarem juntos na mesma requisição. Não abre o banco legado para o serviço novo. Não cria segunda entrada paralela ao APISIX “para emergência”: a contingência é o sítio B, com a mesma configuração vinda do Git. Quando o último consumidor do legado desliga, o adaptador, a publication e a outbox daquele contexto saem no mesmo release — convivência deixada para trás é o monolito renascendo em fila.

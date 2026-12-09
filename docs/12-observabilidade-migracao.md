@@ -1,6 +1,6 @@
 # Observabilidade durante a migração
 
-**Resumo.** Observabilidade é obrigatória desde a Fase 0, no legado e no que for nascendo, e permanece até o desligamento. O objetivo é comparar legado e novo com os mesmos indicadores, decidir o go/no-go de cada corte e acionar rollback com dado, não com impressão. A stack é OpenTelemetry até Prometheus, Loki, Tempo e Grafana, com a borda AWS lida no mesmo Grafana via CloudWatch e X-Ray. O ambiente on-premise já existe e não é dimensionado neste case: a série medida é o que a infra da SME usa para ajustar capacidade. O desenho Lucid é o diagrama **08 Observabilidade da migração**, na [galeria de diagramas](../README.md#diagramas). O uso desses gates no calendário está em [08-plano-migracao-strangler.md](08-plano-migracao-strangler.md). SLOs de produto, que continuam valendo depois da migração, estão em [10-nao-funcionais-performance-ha-seguranca.md](10-nao-funcionais-performance-ha-seguranca.md).
+**Resumo.** Observabilidade é obrigatória desde a Fase 0, no legado e no que for nascendo, e permanece até o desligamento. O objetivo é comparar legado e novo com os mesmos indicadores, decidir o go/no-go de cada corte e acionar rollback com dado, não com impressão. A stack é OpenTelemetry até Prometheus, Loki, Tempo e Grafana, toda open source e no datacenter, com a entrada (APISIX) e a plataforma (Kubernetes, Ceph, CloudNativePG) no mesmo Grafana. A série medida também corrige o dimensionamento indicativo da plataforma antes de cada leva de compra de hardware. O desenho Lucid é o diagrama **08 Observabilidade da migração**, na [galeria de diagramas](../README.md#diagramas). O uso desses gates no calendário está em [08-plano-migracao-strangler.md](08-plano-migracao-strangler.md). SLOs de produto, que continuam valendo depois da migração, estão em [10-nao-funcionais-performance-ha-seguranca.md](10-nao-funcionais-performance-ha-seguranca.md).
 
 ## 1. Por que começa na Fase 0
 
@@ -10,20 +10,21 @@ Durante a convivência, os dois lados recebem tipos diferentes de carga (coorte 
 
 ## 2. O que medir
 
-Três classes, uma tabela. “Onde” diz se a série nasce no legado, no serviço novo, na borda, ou nos três.
+Três classes, uma tabela. “Onde” diz se a série nasce no legado, no serviço novo, na entrada, ou nos três.
 
 | Classe | Métrica | Fonte | Onde | Meta / alerta |
 |---|---|---|---|---|
-| Volumetria | Requisições/s por rota e por sistema | RED do OpenTelemetry; access log do API Gateway e do APISIX | Legado, novo, borda | Desvio sustentado acima de 30% contra o baseline, sem corte programado, vira alerta |
-| Volumetria | Usuários simultâneos e sessões ativas | Contagem na borda e sessões no Keycloak | Borda, legado, novo | Sem teto chuteado antes do baseline; o pico medido alimenta o k6 |
+| Volumetria | Requisições/s por rota e por sistema | RED do OpenTelemetry; access log do APISIX | Legado, novo, entrada | Desvio sustentado acima de 30% contra o baseline, sem corte programado, vira alerta |
+| Volumetria | Usuários simultâneos e sessões ativas | Contagem no APISIX e sessões no Keycloak | Entrada, legado, novo | Sem teto chuteado antes do baseline; o pico medido alimenta o k6 |
 | Volumetria | Lançamentos de nota e de frequência por minuto | Métrica de domínio no `svc-notas`, no `svc-frequencia` e no .NET | Legado × novo | Queda no novo com alta no legado, coorte ligada, indica flag ou cliente no caminho errado |
 | Volumetria | Matrículas por minuto e profundidade da fila virtual | `svc-matricula` | Novo (legado até o corte) | 429 com posição é sucesso degradado; alerta se a espera passar do teto combinado com a secretaria |
 | Volumetria | Documentos emitidos e idade da fila prioritária | Contador de PDF e fila Celery | Novo e legado | Alerta se a idade passar de 15 s; conclusão em menos de 30 s |
 | Volumetria | Profundidade e idade das filas RabbitMQ | Exporter do RabbitMQ | Plataforma | Idade crescente = consumidor parado |
-| Performance | Latência p50, p95 e p99 por rota | Histograma OTel e latência do API Gateway | Legado, novo, borda | Go: p95 do novo ≤ p95 do legado e ≤ 300 ms (leitura) ou 500 ms (escrita do diário) |
-| Performance | Taxa de 5xx e de 4xx | RED | Legado, novo, borda | Go: 5xx < 0,5%. Rollback: 5xx > 1% por 5 min. 4xx de validação não consome disponibilidade |
+| Performance | Latência p50, p95 e p99 por rota | Histograma OTel e latência do APISIX | Legado, novo, entrada | Go: p95 do novo ≤ p95 do legado e ≤ 300 ms (leitura) ou 500 ms (escrita do diário) |
+| Performance | Taxa de 5xx e de 4xx | RED | Legado, novo, entrada | Go: 5xx < 0,5%. Rollback: 5xx > 1% por 5 min. 4xx de validação não consome disponibilidade |
 | Performance | CPU, memória, conexões no PostgreSQL e no PgBouncer, locks | Exporter do banco, `pg_stat_activity`, pool | Legado e novo | Alerta em saturação do pool ou lock acima do limiar visto no baseline |
-| Performance | Overhead da borda, hit do cache do authorizer, cold start | CloudWatch (API Gateway, Lambda, ElastiCache Redis, WAF) | Borda | Overhead p95 ≤ 40 ms; hit ≥ 80% no pico; cold start < 1% das invocações nas janelas; p95 do authorizer em miss ≤ 20 ms |
+| Performance | Overhead da entrada, hit do cache de decisão, bloqueios do WAF | Métricas do APISIX (Prometheus) e log do Coraza (Loki) | Entrada | Overhead p95 ≤ 15 ms; hit ≥ 80% no pico; p95 da validação em miss ≤ 3 ms; falso positivo do WAF investigado antes de cada corte |
+| Saturação | Saúde da plataforma: nós, Ceph (OSD, capacidade, latência), CloudNativePG (lag local e entre sítios), Redis, RabbitMQ | Exporters de cada componente no Prometheus | Plataforma | Ceph < 75% de capacidade; lag entre sítios < 5 min; nenhum nó `NotReady` na véspera de corte |
 | Integração | Lag do CDC Debezium | Métrica do conector e atraso de slot/WAL | Legado → novo | Go: < 30 s. Pausa ou rollback: > 5 min |
 | Integração | Divergência da reconciliação | Job diário, métrica por agregado | Legado × novo | Zero em nota fechada, vaga efetivada e documento emitido. Contagem de rascunho: 0,1% só abre investigação |
 | Integração | Idade do outbox | Tabela de outbox | Novo → legado | Alerta acima de 60 s; zerar antes do fechamento de bimestre da coorte |
@@ -34,11 +35,11 @@ Saturação de CPU e memória do processo entra no mesmo exporter. Ela informa a
 
 Padrão único: OpenTelemetry. Django usa o SDK e a auto-instrumentação (HTTP, PostgreSQL, Celery). O .NET 6 legado usa OpenTelemetry .NET auto-instrumentation, sem reescrever o monolito para isso. O React usa OpenTelemetry Web / Grafana Faro e Web Vitals (LCP, INP, CLS) por rota, no RUM do navegador da escola. O build é o SPA Vite; o RUM não envia corpo de formulário nem nota.
 
-Tudo que nasce on-prem passa pelo OpenTelemetry Collector on-prem (recepção OTLP, lote, filtro de atributo proibido, exportação). Prometheus guarda métrica, Loki guarda log, Tempo guarda trace, Grafana é a tela, Alertmanager página o plantão. Uma pilha só, no ambiente que a SME já opera.
+Dentro de cada cluster (e nas VMs do legado) rodam **só agentes**: OpenTelemetry Collector (recepção OTLP, log dos containers, lote, filtro de atributo proibido, exportação) e Prometheus em modo agent (coleta dos exporters). Eles enviam para a **observabilidade central no cluster `gestao`**: Prometheus guarda métrica, Loki guarda log, Tempo guarda trace, Grafana é a tela, Alertmanager página o plantão. Uma pilha só para todos os clusters, fora do `prod`: o pico do diário não disputa recurso com a telemetria, e a ferramenta que mostra o incidente não cai junto com ele. Um Prometheus pequeno no `dr` vigia o central.
 
-A borda (CloudFront, WAF, API Gateway, Lambda Authorizer, ElastiCache) e o S3 (erros 4xx/5xx, latência, tamanho dos buckets, atraso de arquivamento de WAL, duração do ensaio de restore) emitem métrica e log no CloudWatch; a borda emite também trace no AWS X-Ray. Os dois são data sources do mesmo Grafana. O console da AWS não é a tela do plantão. O trace context W3C (`traceparent`) nasce ou é preservado na borda e segue pelo VPC Link, pelo ALB, pelo serviço Django e, no pass-through, até o .NET legado. Um 5xx na escola se procura num trace só, da borda ao banco.
+A entrada (APISIX, Coraza) e a plataforma (Kubernetes, Cilium/Hubble, Ceph e o RGW — erros, latência, tamanho dos buckets, atraso de arquivamento de WAL, duração do ensaio de restore —, CloudNativePG, Redis, RabbitMQ, Vault) exportam métrica para o mesmo Prometheus e log para o mesmo Loki. O trace context W3C (`traceparent`) nasce ou é preservado no APISIX e segue pelo serviço Django e, nas rotas não migradas, até o .NET legado. Um 5xx na escola se procura num trace só, da entrada ao banco.
 
-Correlação: a borda gera ou preserva o identificador (`$context.requestId` do API Gateway, alinhado ao `traceparent`). Django, Celery e o legado o carregam. Sem isso, “a nota não gravou” se procura em quatro lugares.
+Correlação: o APISIX gera ou preserva o identificador (`X-Request-Id`, alinhado ao `traceparent`). Django, Celery e o legado o carregam. Sem isso, “a nota não gravou” se procura em quatro lugares.
 
 ## 4. Baseline do legado na Fase 0
 
@@ -52,7 +53,7 @@ O baseline cobre, no mínimo, dias de aula cheia. Se março não tiver pico de d
 |---|---|
 | Visão executiva da migração | Qual percentual de tráfego ainda está no legado, por contexto; coorte atual; último go/no-go; incidentes da quinzena |
 | Legado × novo por domínio | p95, erro, req/s e saturação da mesma rota nos dois lados, filtrado por coorte |
-| Borda AWS | Overhead, 401/403, hit do cache de decisão, cold start, throttling, saúde do Direct Connect e da VPN |
+| Entrada e plataforma | Overhead do APISIX, 401/403, hit do cache de decisão, bloqueios do WAF, rate limit; nós por pool, Ceph, lag de réplica local e entre sítios, sessão BGP do VIP |
 | Banco e PgBouncer | Conexões físicas versus sessões de aplicação, lag de réplica, locks, checkpoints, no legado e em cada serviço |
 | Filas, CDC e outbox | Profundidade e idade por fila, lag do Debezium, idade do outbox, slot de WAL |
 | Reconciliação | Divergência por agregado (nota fechada, frequência, vaga, documento), idade do último job bem-sucedido |
@@ -61,7 +62,7 @@ A secretaria vê, na visão executiva, a profundidade da fila de matrícula e o 
 
 ## 6. SLOs e burn-rate
 
-Os SLOs de produto estão no documento 10: 99,9% no ano, 99,95% nas janelas críticas, p95 de leitura < 300 ms, p95 de escrita do diário < 500 ms, overhead da borda ≤ 40 ms, documento < 30 s, divergência zero no dado crítico. Aqui eles viram recording rules e alerta de queima de orçamento.
+Os SLOs de produto estão no documento 10: 99,9% no ano, 99,95% nas janelas críticas, p95 de leitura < 300 ms, p95 de escrita do diário < 500 ms, overhead da entrada ≤ 15 ms, documento < 30 s, divergência zero no dado crítico. Aqui eles viram recording rules e alerta de queima de orçamento.
 
 - **Página:** a janela de 1 hora e a de 6 horas, juntas, projetam o esgotamento do orçamento mensal em menos de dois dias.
 - **Ticket:** a janela de 3 dias projeta esgotamento antes do fim do mês.
@@ -81,17 +82,17 @@ Vale para o piloto e para cada ampliação de coorte. A mesma tabela está no pl
 | Estabilidade | 2 semanas na coorte, com dia letivo cheio | Página repetida na coorte impede ampliação |
 | Outbox | Zerada antes do fechamento; alerta se a idade passar de 60 s | Idade crescente com consumidor parado |
 | k6 | Dentro do SLO e sem regressão contra o baseline | Sem ensaio comparado ao baseline, o voto é no-go |
-| Borda, no corte que passa por ela | Overhead p95 ≤ 40 ms; authorizer dentro do hit e do cold start da seção 2 | Erro sustentado de authorizer aciona a contingência (DNS para o APISIX), e o corte espera |
+| Entrada e plataforma | Overhead p95 ≤ 15 ms; cache de decisão dentro do hit da seção 2; Ceph saudável; DR com lag < 5 min | Erro sustentado no APISIX, Ceph degradado ou DR atrasado: o corte espera |
 
-Os dois gatilhos de cinco minutos (5xx e p99) são automáticos: a flag da coorte volta para o legado sem esperar reunião. A decisão em cache na borda expira em até 60 s; o runbook completo cabe em menos de 5 minutos. Outbox da coorte é drenada antes de devolver escrita. Os outros gatilhos pausam ampliação e acordam o plantão, com o mesmo botão de flag no runbook.
+Os dois gatilhos de cinco minutos (5xx e p99) são automáticos: a flag da coorte volta para o legado sem esperar reunião. A decisão em cache no APISIX expira em até 60 s; o runbook completo cabe em menos de 5 minutos. Outbox da coorte é drenada antes de devolver escrita. Os outros gatilhos pausam ampliação e acordam o plantão, com o mesmo botão de flag no runbook.
 
 ## 8. Ensaio de carga
 
-k6 (AGPL, uso interno) em homologação, dado anonimizado, antes de cada corte e antes de cada janela crítica. O relatório coloca o resultado ao lado do baseline da Fase 0 e ao lado da meta absoluta. Passa se não piorar o baseline e se couber no SLO. Cenários mínimos: leitura na ordem do pico de matrícula (25–40 mil sessões, ~3–5 mil req/s na borda); 1.500 escritas/s no diário; fila de documentos de um fechamento; matrícula com fila virtual; overhead da borda no caminho quente e em miss. Promoção do primário do PostgreSQL entra no ensaio só como prova do HA que o ambiente existente já tem, combinada com a infra, com meta de failover < 1 min e RPO 0. Este case não desenha esse HA.
+k6 (AGPL, uso interno) em homologação, dado anonimizado, antes de cada corte e antes de cada janela crítica. O relatório coloca o resultado ao lado do baseline da Fase 0 e ao lado da meta absoluta. Passa se não piorar o baseline e se couber no SLO. Cenários mínimos: leitura na ordem do pico de matrícula (25–40 mil sessões, ~3–5 mil req/s no APISIX); 1.500 escritas/s no diário; fila de documentos de um fechamento; matrícula com fila virtual; overhead da entrada (APISIX) no caminho quente e em miss. Promoção do primário do PostgreSQL entra no ensaio só como prova do HA que o ambiente existente já tem, combinada com a infra, com meta de failover < 1 min e RPO 0. Este case não desenha esse HA.
 
 ## 9. Relatório de volumetria antes da janela crítica
 
-Uma página, publicada antes de: pré-matrícula de novembro, emissão de fim de ano, duas últimas semanas de cada bimestre, e matrícula de janeiro. Conteúdo: req/s por rota no legado e no novo, usuários simultâneos, profundidade de fila, 5xx, p95, lag de CDC, idade do outbox, folga de conexões no PgBouncer e de CPU frente ao baseline. Destinatários: squad, SRE e a infra da SME. Se a folga estiver fina, a ação é reduzir coorte, segurar o corte, ou pedir ajuste no ambiente existente. Não é abrir compra de hardware dentro deste case.
+Uma página, publicada antes de: pré-matrícula de novembro, emissão de fim de ano, duas últimas semanas de cada bimestre, e matrícula de janeiro. Conteúdo: req/s por rota no legado e no novo, usuários simultâneos, profundidade de fila, 5xx, p95, lag de CDC, idade do outbox, folga de conexões no PgBouncer e de CPU frente ao baseline. Destinatários: squad, SRE e a infra da SME. Se a folga estiver fina, a ação é reduzir coorte, segurar o corte, ou antecipar a segunda leva de nós do pool `app` (planejada com esta mesma série, nunca durante a janela).
 
 ## 10. Capacidade do on-prem a partir do medido
 
@@ -119,7 +120,7 @@ Trace no pico amostra 100% de erro e uma fração do sucesso, para o Tempo não 
 | Plataforma / SRE (duas pessoas no plano-base) | Collector, dashboards, Alertmanager, burn-rate, harness do k6, relatório de volumetria, runbook de cada alerta de página |
 | Squad de produto | Métrica de domínio (nota por minuto, matrícula por minuto, reconciliação) e o voto de go com esses números |
 | DBA, part-time | `pg_stat_statements`, pool, locks, lag de réplica |
-| Infra da SME, part-time | Ajuste de capacidade do ambiente existente quando o relatório mostrar saturação |
+| Infra da SME, part-time | Hardware, rede e sítio B; ajuste de capacidade quando o relatório mostrar saturação; operação conjunta da plataforma |
 
 Não há NOC de 24 horas. Alerta de página é queima de orçamento, 5xx da coorte, banco, fila prioritária, lag de CDC e disco de WAL. Alerta sem runbook é ruído e sai. No cenário de time menor do documento 08, sem SRE dedicado, esta lista continua existindo: ela passa a ser parte do mesmo squad, e o primeiro corte espera o painel, não o contrário.
 
@@ -130,12 +131,15 @@ flowchart LR
   react["React: OTel Web / Faro e Web Vitals"]
   django["Django: SDK e auto-instrumentação"]
   dotnet[".NET 6: auto-instrumentação OTel"]
-  edge["Borda AWS: CloudWatch e X-Ray"]
-  collector["OTel Collector on-prem"]
-  prom["Prometheus"]
-  loki["Loki"]
-  tempo["Tempo"]
-  grafana["Grafana e Alertmanager"]
+  edge["APISIX, Kubernetes, Ceph, CloudNativePG: exporters"]
+  collector["OTel Collector (agente em cada cluster)"]
+  pagent["Prometheus agent (em cada cluster)"]
+  subgraph central [Cluster gestao — observabilidade central]
+    prom["Prometheus"]
+    loki["Loki"]
+    tempo["Tempo"]
+    grafana["Grafana e Alertmanager"]
+  end
   react --> collector
   django --> collector
   dotnet --> collector
@@ -145,7 +149,8 @@ flowchart LR
   prom --> grafana
   loki --> grafana
   tempo --> grafana
-  edge --> grafana
+  edge --> pagent
+  pagent -->|remote write| prom
 ```
 
 O diagrama Lucid **08 Observabilidade da migração** é a figura desta seção para a banca. Este mermaid é o apoio no repositório.
